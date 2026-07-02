@@ -2,8 +2,6 @@
 
 This repository contains the public analysis pipeline for a study of how a user's immediately preceding Reddit conversation context relates to the quality and destination of a subsequent comment in a focal political discussion.
 
-The pipeline is designed for researchers with authorized access to compatible Reddit data in BigQuery.
-
 ## What the pipeline estimates
 
 The core analyses compare a single-conversation reference state with three multi-conversation prior-context states:
