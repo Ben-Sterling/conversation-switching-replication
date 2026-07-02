@@ -1,0 +1,1623 @@
+-- ============================================================
+-- 004a_pair_and_sample_expanded_binned_candidates_v2_cumulative_def1.sql
+--
+-- Parallel pairing and deterministic target-balanced sampling for the
+-- expanded conversation-switching design, including the cumulative-lookback
+-- Def 1 branch created in 003d.
+--
+-- Depends on 003a candidate tables and 003d cumulative Def 1 candidate tables. This stage does NOT compute model
+-- features. It produces paired/sampled identifiers, two anchor rows per
+-- pair, and a compact unique-comment input table for later Colab-based
+-- connective-language scoring.
+--
+-- Matching key:
+--   author × target_subreddit × fixed prior-time bin
+--
+-- A multi candidate is paired with its nearest eligible single-conversation
+-- anchor for the same matching key, up to ${P_MAX_PAIR_GAP_DAYS} away. Legacy
+-- bin-local definitions pair only with legacy bin-local singles. The cumulative
+-- Def 1 definition pairs only with cumulative-lookback singles. The nearest
+-- single is independent of context condition; individual multi candidates retain
+-- their own definition and designated-prior context.
+--
+-- Sampling:
+--   Up to ${PAIRS_PER_TARGET_CONTEXT_BIN} non-overlapping pairs in every
+--   definition × target × bin × context cell. Comment keys cannot be reused
+--   within a definition. Each author contributes at most one candidate to a
+--   given definition × target × bin × context cell before global no-overlap
+--   resolution.
+-- ============================================================
+
+DECLARE P_RUN_ID STRING DEFAULT '${RUN_ID}';
+DECLARE P_SEED STRING DEFAULT '${SEED}';
+DECLARE P_PAIRS_PER_TARGET_CONTEXT_BIN INT64 DEFAULT ${PAIRS_PER_TARGET_CONTEXT_BIN};
+DECLARE P_MAX_PAIR_GAP_DAYS INT64 DEFAULT ${PAIR_MAX_GAP_DAYS};
+DECLARE P_MAX_PAIR_GAP_SECONDS INT64 DEFAULT P_MAX_PAIR_GAP_DAYS * 24 * 60 * 60;
+
+CREATE SCHEMA IF NOT EXISTS `${PROJECT_ID}.${OUTPUT_DATASET}`
+OPTIONS(location = 'US');
+
+
+-- ============================================================
+-- 1. Narrow multi-candidate keys, combined across definitions
+--    and comparison implementations.
+--
+--
+-- Output is expanded_pairing_multi_candidate_keys_v2_cumulative_def1
+--
+-- where each row is one eligible multi-conversation candidate:
+--
+-- comparison implementation
+-- × multi-conversation definition
+-- × target subreddit
+-- × time bin
+-- × prior-context category
+-- × author
+-- × multi anchor
+-- × designated prior
+-- 
+-- where multi anchor is the comment we're going to analyze
+-- designated prior is the earlier comment that defines the conversation context
+--
+-- Note the introduction of comparison_implementation
+-- There are two possible implementations:
+-- legacy_bin_local
+--    Multi candidates must later pair only with legacy bin-local
+--    single-conversation candidates.
+--
+-- cumulative_lookback
+--    Cumulative Def 1 candidates must later pair only with cumulative
+--    single-conversation candidates.
+-- 
+-- The cumulative Def 1 branch is intentionally retained as a separate
+-- comparison implementation. This lets the later matching stage use the
+-- correct single-candidate universe for each multi candidate.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_candidate_keys_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+SELECT
+  'legacy_bin_local' AS comparison_implementation,
+  multi_definition,
+  multi_conversation_candidate_id,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_post_fullname,
+  multi_anchor_comment_fullname,
+  multi_anchor_comment_id,
+  multi_anchor_created_utc,
+  prior_comment_fullname
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  'legacy_bin_local' AS comparison_implementation,
+  multi_definition,
+  multi_conversation_candidate_id,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_post_fullname,
+  multi_anchor_comment_fullname,
+  multi_anchor_comment_id,
+  multi_anchor_created_utc,
+  prior_comment_fullname
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def2_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  'legacy_bin_local' AS comparison_implementation,
+  multi_definition,
+  multi_conversation_candidate_id,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_post_fullname,
+  multi_anchor_comment_fullname,
+  multi_anchor_comment_id,
+  multi_anchor_created_utc,
+  prior_comment_fullname
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def3_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  'cumulative_lookback' AS comparison_implementation,
+  multi_definition,
+  multi_conversation_candidate_id,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_post_fullname,
+  multi_anchor_comment_fullname,
+  multi_anchor_comment_id,
+  multi_anchor_created_utc,
+  prior_comment_fullname
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`;
+
+-- ============================================================
+-- 2. Unique multi-anchor events.
+--
+-- A single target-thread entry can generate multiple multi-candidate rows
+-- (for example, one per context or definition). Its nearest eligible single
+-- reference is nevertheless determined only by author, target, and bin, so
+-- calculate that nearest reference once per unique multi anchor and
+-- comparison implementation.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_anchor_events_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, author, multi_anchor_created_utc
+AS
+SELECT DISTINCT
+  comparison_implementation,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  author,
+  multi_anchor_comment_fullname,
+  multi_anchor_comment_id,
+  multi_anchor_created_utc
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_candidate_keys_v2_cumulative_def1_${RUN_ID}`;
+
+
+-- ============================================================
+-- 3. Nearest eligible single-conversation reference for every unique
+--    multi anchor.
+--
+-- We do this twice, once for each comparison implementation:
+--   * legacy_bin_local: legacy Def 1 / Def 2 / Def 3 multi candidates
+--     are eligible only for legacy bin-local single anchors.
+--   * cumulative_lookback: cumulative Def 1 multi candidates are eligible
+--     only for cumulative-lookback single anchors.
+--
+-- Recall that a multi anchor is an entry comment with qualifying 
+-- prior activity. We're now searching for a comparable entry 
+-- by the same author that qualifies as a single conversation.
+-- We're searching for that comparison within the same
+-- comparison implementation
+-- × target subreddit
+-- × time bin
+-- × author
+-- 
+-- We do this in 4 stages:
+-- 1. Build an ordered event stream
+-- 2. Identify the nearest PRECEDING AND FOLLOWING single candidates
+-- 3. Turn those into at most 2 pairing options per multi anchor
+-- 4. Retain the closest option within the maximum allowed gap
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_nearest_single_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, author, multi_anchor_created_utc
+AS
+WITH events AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    'single' AS event_role,
+    s.target_subreddit,
+    s.target_rank,
+    s.window_start_minutes,
+    s.window_end_minutes,
+    s.window_label,
+    s.author,
+    s.single_conversation_candidate_id,
+    s.single_anchor_comment_fullname AS event_comment_fullname,
+    s.single_anchor_comment_id AS event_comment_id,
+    s.single_anchor_created_utc AS event_created_utc,
+    CAST(NULL AS STRING) AS multi_anchor_comment_fullname,
+    CAST(NULL AS STRING) AS multi_anchor_comment_id,
+    CAST(NULL AS INT64) AS multi_anchor_created_utc
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}` AS s
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS comparison_implementation,
+    'single' AS event_role,
+    s.target_subreddit,
+    s.target_rank,
+    s.window_start_minutes,
+    s.window_end_minutes,
+    s.window_label,
+    s.author,
+    s.single_conversation_candidate_id,
+    s.single_anchor_comment_fullname AS event_comment_fullname,
+    s.single_anchor_comment_id AS event_comment_id,
+    s.single_anchor_created_utc AS event_created_utc,
+    CAST(NULL AS STRING) AS multi_anchor_comment_fullname,
+    CAST(NULL AS STRING) AS multi_anchor_comment_id,
+    CAST(NULL AS INT64) AS multi_anchor_created_utc
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}` AS s
+
+  UNION ALL
+
+  SELECT
+    m.comparison_implementation,
+    'multi' AS event_role,
+    m.target_subreddit,
+    m.target_rank,
+    m.window_start_minutes,
+    m.window_end_minutes,
+    m.window_label,
+    m.author,
+    CAST(NULL AS STRING) AS single_conversation_candidate_id,
+    m.multi_anchor_comment_fullname AS event_comment_fullname,
+    m.multi_anchor_comment_id AS event_comment_id,
+    m.multi_anchor_created_utc AS event_created_utc,
+    m.multi_anchor_comment_fullname,
+    m.multi_anchor_comment_id,
+    m.multi_anchor_created_utc
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_anchor_events_v2_cumulative_def1_${RUN_ID}` AS m
+),
+
+neighbours AS (
+  SELECT
+    *,
+    LAST_VALUE(
+      IF(event_role = 'single', single_conversation_candidate_id, NULL)
+      IGNORE NULLS
+    ) OVER (
+      PARTITION BY
+        comparison_implementation,
+        target_subreddit,
+        window_start_minutes,
+        window_end_minutes,
+        author
+      ORDER BY event_created_utc, event_comment_id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS previous_single_candidate_id,
+
+    FIRST_VALUE(
+      IF(event_role = 'single', single_conversation_candidate_id, NULL)
+      IGNORE NULLS
+    ) OVER (
+      PARTITION BY
+        comparison_implementation,
+        target_subreddit,
+        window_start_minutes,
+        window_end_minutes,
+        author
+      ORDER BY event_created_utc, event_comment_id
+      ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+    ) AS next_single_candidate_id
+  FROM events
+),
+
+single_lookup AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+),
+
+pair_options AS (
+  SELECT
+    n.comparison_implementation,
+    n.target_subreddit,
+    n.target_rank,
+    n.window_start_minutes,
+    n.window_end_minutes,
+    n.window_label,
+    n.author,
+    n.multi_anchor_comment_fullname,
+    n.multi_anchor_comment_id,
+    n.multi_anchor_created_utc,
+    s.single_conversation_candidate_id,
+    'before_single' AS multi_relative_to_single,
+    n.multi_anchor_created_utc - s.single_anchor_created_utc
+      AS pairing_gap_seconds
+  FROM neighbours AS n
+  JOIN single_lookup AS s
+    ON n.comparison_implementation = s.comparison_implementation
+   AND n.previous_single_candidate_id = s.single_conversation_candidate_id
+  WHERE n.event_role = 'multi'
+
+  UNION ALL
+
+  SELECT
+    n.comparison_implementation,
+    n.target_subreddit,
+    n.target_rank,
+    n.window_start_minutes,
+    n.window_end_minutes,
+    n.window_label,
+    n.author,
+    n.multi_anchor_comment_fullname,
+    n.multi_anchor_comment_id,
+    n.multi_anchor_created_utc,
+    s.single_conversation_candidate_id,
+    'after_single' AS multi_relative_to_single,
+    s.single_anchor_created_utc - n.multi_anchor_created_utc
+      AS pairing_gap_seconds
+  FROM neighbours AS n
+  JOIN single_lookup AS s
+    ON n.comparison_implementation = s.comparison_implementation
+   AND n.next_single_candidate_id = s.single_conversation_candidate_id
+  WHERE n.event_role = 'multi'
+),
+
+ranked AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        comparison_implementation,
+        target_subreddit,
+        window_start_minutes,
+        window_end_minutes,
+        author,
+        multi_anchor_comment_fullname
+      ORDER BY
+        pairing_gap_seconds,
+        CASE multi_relative_to_single
+          WHEN 'before_single' THEN 1
+          ELSE 2
+        END,
+        single_conversation_candidate_id
+    ) AS nearest_single_rank
+  FROM pair_options
+  WHERE pairing_gap_seconds BETWEEN 0 AND P_MAX_PAIR_GAP_SECONDS
+)
+
+SELECT * EXCEPT(nearest_single_rank)
+FROM ranked
+WHERE nearest_single_rank = 1;
+
+
+-- ============================================================
+-- 4. Attach the nearest eligible single reference to each multi candidate.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_matched_multi_candidates_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+WITH single_lookup AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+)
+SELECT
+  m.*,
+  n.single_conversation_candidate_id,
+  s.single_anchor_comment_fullname,
+  n.multi_relative_to_single,
+  n.pairing_gap_seconds
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_candidate_keys_v2_cumulative_def1_${RUN_ID}` AS m
+JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_nearest_single_v2_cumulative_def1_${RUN_ID}` AS n
+  ON m.comparison_implementation = n.comparison_implementation
+ AND m.target_subreddit = n.target_subreddit
+ AND m.window_start_minutes = n.window_start_minutes
+ AND m.window_end_minutes = n.window_end_minutes
+ AND m.author = n.author
+ AND m.multi_anchor_comment_fullname = n.multi_anchor_comment_fullname
+JOIN single_lookup AS s
+  ON n.comparison_implementation = s.comparison_implementation
+ AND n.single_conversation_candidate_id = s.single_conversation_candidate_id;
+
+
+-- ============================================================
+-- 5. Retain one best candidate per author × comparison implementation × definition × target × bin ×
+--    context cell. This prevents highly active authors from dominating
+--    target-balanced samples before global no-comment-reuse resolution.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+WITH keyed AS (
+  SELECT
+    TO_HEX(SHA256(CAST(CONCAT(
+      P_RUN_ID, ':', comparison_implementation, ':', multi_definition, ':',
+      single_conversation_candidate_id, ':',
+      multi_conversation_candidate_id
+    ) AS BYTES))) AS pair_candidate_id,
+    *,
+    ARRAY(
+      SELECT key_comment
+      FROM UNNEST([
+        single_anchor_comment_fullname,
+        multi_anchor_comment_fullname,
+        prior_comment_fullname
+      ]) AS key_comment
+      WHERE key_comment IS NOT NULL
+    ) AS key_comment_fullnames
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_matched_multi_candidates_v2_cumulative_def1_${RUN_ID}`
+),
+
+valid AS (
+  SELECT *
+  FROM keyed
+  WHERE ARRAY_LENGTH(key_comment_fullnames) = ARRAY_LENGTH(
+    ARRAY(
+      SELECT DISTINCT key_comment
+      FROM UNNEST(key_comment_fullnames) AS key_comment
+    )
+  )
+),
+
+ranked AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        comparison_implementation,
+        multi_definition,
+        target_subreddit,
+        window_start_minutes,
+        window_end_minutes,
+        author,
+        prior_context_type
+      ORDER BY
+        pairing_gap_seconds,
+        FARM_FINGERPRINT(CONCAT(
+          P_SEED, ':pool:', comparison_implementation, ':', multi_definition, ':', target_subreddit, ':',
+          window_label, ':', prior_context_type, ':', author, ':',
+          pair_candidate_id
+        )),
+        pair_candidate_id
+    ) AS author_cell_rank
+  FROM valid
+)
+
+SELECT * EXCEPT(author_cell_rank)
+FROM ranked
+WHERE author_cell_rank = 1;
+
+
+-- ============================================================
+-- 6. Enforce no comment reuse within each comparison implementation × definition.
+--
+-- The deterministic owner rule is applied across all target, context, and
+-- bin cells within each comparison implementation × definition, so the
+-- selected pairs are comment-disjoint within that analysis definition. Separate
+-- definitions remain separate analyses and may legitimately share comments.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_nonoverlap_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+WITH prioritized AS (
+  SELECT
+    *,
+    FARM_FINGERPRINT(CONCAT(
+      P_SEED, ':nonoverlap:', comparison_implementation, ':', multi_definition, ':', target_subreddit, ':',
+      window_label, ':', prior_context_type, ':', author, ':', pair_candidate_id
+    )) AS global_priority
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_v2_cumulative_def1_${RUN_ID}`
+),
+
+pair_keys AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    pair_candidate_id,
+    key_comment_fullname
+  FROM prioritized,
+  UNNEST(key_comment_fullnames) AS key_comment_fullname
+),
+
+comment_owner AS (
+  SELECT
+    pk.comparison_implementation,
+    pk.multi_definition,
+    pk.key_comment_fullname,
+    ARRAY_AGG(
+      p.pair_candidate_id
+      ORDER BY p.global_priority, p.pair_candidate_id
+      LIMIT 1
+    )[OFFSET(0)] AS owning_pair_candidate_id
+  FROM pair_keys AS pk
+  JOIN prioritized AS p
+    ON pk.pair_candidate_id = p.pair_candidate_id
+  GROUP BY pk.comparison_implementation, pk.multi_definition, pk.key_comment_fullname
+)
+
+SELECT p.* EXCEPT(global_priority)
+FROM prioritized AS p
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM pair_keys AS pk
+  JOIN comment_owner AS co
+    ON pk.comparison_implementation = co.comparison_implementation
+   AND pk.multi_definition = co.multi_definition
+   AND pk.key_comment_fullname = co.key_comment_fullname
+  WHERE pk.pair_candidate_id = p.pair_candidate_id
+    AND co.owning_pair_candidate_id != p.pair_candidate_id
+);
+
+
+-- ============================================================
+-- 7. Deterministic target-balanced sample.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+WITH ranked AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        comparison_implementation,
+        multi_definition,
+        target_subreddit,
+        window_start_minutes,
+        window_end_minutes,
+        prior_context_type
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          P_SEED, ':sample:', comparison_implementation, ':', multi_definition, ':', target_subreddit, ':',
+          window_label, ':', prior_context_type, ':', pair_candidate_id
+        )),
+        pair_candidate_id
+    ) AS sampled_rank_within_target_context_bin
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_nonoverlap_v2_cumulative_def1_${RUN_ID}`
+)
+
+SELECT
+  CONCAT(
+    'target_balanced:', comparison_implementation, ':', multi_definition, ':', target_subreddit, ':',
+    window_label, ':', prior_context_type, ':',
+    CAST(sampled_rank_within_target_context_bin AS STRING)
+  ) AS sampled_pair_id,
+  'target_balanced' AS analysis_sample_type,
+  sampled_rank_within_target_context_bin,
+  * EXCEPT(sampled_rank_within_target_context_bin)
+FROM ranked
+WHERE sampled_rank_within_target_context_bin <= P_PAIRS_PER_TARGET_CONTEXT_BIN;
+
+
+-- ============================================================
+-- 8. Long, feature-ready selected anchor table.
+--
+-- This is intentionally not a final model table. It preserves the raw
+-- anchor and designated-prior fields needed for future outcome-specific
+-- feature construction, while retaining a direct pair identifier.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+WITH single_lookup AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+),
+
+multi_lookup AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def2_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def3_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS comparison_implementation,
+    *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+),
+
+pair_wide AS (
+  SELECT
+    p.sampled_pair_id,
+    p.analysis_sample_type,
+    p.sampled_rank_within_target_context_bin,
+    p.pair_candidate_id,
+    p.comparison_implementation,
+    p.multi_definition,
+    p.target_subreddit,
+    p.target_rank,
+    p.window_start_minutes,
+    p.window_end_minutes,
+    p.window_label,
+    p.prior_context_type,
+    p.author,
+    p.multi_relative_to_single,
+    p.pairing_gap_seconds,
+    p.single_conversation_candidate_id,
+    p.multi_conversation_candidate_id,
+
+    s.single_post_fullname,
+    s.single_post_id,
+    s.single_anchor_comment_fullname,
+    s.single_anchor_comment_id,
+    s.single_anchor_parent_id,
+    s.single_anchor_parent_comment_id,
+    s.single_anchor_created_utc,
+    s.single_anchor_created_ts,
+    s.single_anchor_score,
+    s.single_anchor_body,
+    s.single_anchor_length,
+    s.single_anchor_comment_level,
+    s.single_anchor_is_top_level,
+    s.single_anchor_subreddit_political_status,
+    s.single_anchor_subreddit_political_comments_percent,
+    s.single_anchor_subreddit_ci_95,
+    s.single_anchor_score_segment,
+    s.single_anchor_subreddit_mean_score,
+    s.single_anchor_subreddit_sd_score,
+    s.single_anchor_user_subreddit_mean_score,
+    s.single_anchor_user_subreddit_sd_score,
+
+    m.multi_post_fullname,
+    m.multi_post_id,
+    m.multi_anchor_comment_fullname,
+    m.multi_anchor_comment_id,
+    m.multi_anchor_parent_id,
+    m.multi_anchor_parent_comment_id,
+    m.multi_anchor_created_utc,
+    m.multi_anchor_created_ts,
+    m.multi_anchor_score,
+    m.multi_anchor_body,
+    m.multi_anchor_length,
+    m.multi_anchor_comment_level,
+    m.multi_anchor_is_top_level,
+    m.multi_anchor_subreddit_political_status,
+    m.multi_anchor_subreddit_political_comments_percent,
+    m.multi_anchor_subreddit_ci_95,
+    m.multi_anchor_score_segment,
+    m.multi_anchor_subreddit_mean_score,
+    m.multi_anchor_subreddit_sd_score,
+    m.multi_anchor_user_subreddit_mean_score,
+    m.multi_anchor_user_subreddit_sd_score,
+
+    m.prior_comment_fullname,
+    m.prior_comment_id,
+    m.prior_subreddit,
+    m.prior_post_fullname,
+    m.prior_post_id,
+    m.prior_parent_id,
+    m.prior_parent_comment_id,
+    m.prior_comment_level,
+    m.prior_comment_score,
+    m.prior_comment_body,
+    m.prior_comment_length,
+    m.prior_created_utc,
+    m.prior_created_ts,
+    m.seconds_before_entry,
+    m.prior_subreddit_political_status,
+    m.prior_subreddit_political_comments_percent,
+    m.prior_subreddit_ci_95,
+    m.prior_is_same_level_as_entry,
+    m.prior_score_segment,
+    m.prior_subreddit_mean_score,
+    m.prior_subreddit_sd_score,
+    m.prior_user_subreddit_mean_score,
+    m.prior_user_subreddit_sd_score,
+
+    m.n_total_prior_in_window,
+    m.n_prior_analytic_category,
+    m.n_prior_non_analytic_category,
+    m.n_prior_same_target_different_thread,
+    m.n_prior_different_political,
+    m.n_prior_nonpolitical,
+    m.n_prior_other_unmeasured,
+    m.n_distinct_prior_subreddits,
+    m.n_distinct_prior_threads,
+    m.min_seconds_before_entry,
+    m.max_seconds_before_entry,
+    m.mean_seconds_before_entry,
+    m.n_non_category_comments_in_window,
+    m.sum_non_category_scores,
+    m.mean_non_category_score,
+    m.min_non_category_score,
+    m.max_non_category_score,
+    m.n_non_category_below_1
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}` AS p
+  JOIN single_lookup AS s
+    ON p.comparison_implementation = s.comparison_implementation
+   AND p.single_conversation_candidate_id = s.single_conversation_candidate_id
+  JOIN multi_lookup AS m
+    ON p.comparison_implementation = m.comparison_implementation
+   AND p.multi_definition = m.multi_definition
+   AND p.multi_conversation_candidate_id = m.multi_conversation_candidate_id
+)
+
+SELECT
+  sampled_pair_id,
+  analysis_sample_type,
+  sampled_rank_within_target_context_bin,
+  pair_candidate_id,
+  comparison_implementation,
+  multi_definition,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_relative_to_single,
+  pairing_gap_seconds,
+  single_conversation_candidate_id,
+  multi_conversation_candidate_id,
+  'single_conversation' AS conversation_type,
+  FALSE AS is_multi_conversation,
+
+  single_post_fullname AS post_fullname,
+  single_post_id AS post_id,
+  single_anchor_comment_fullname AS anchor_comment_fullname,
+  single_anchor_comment_id AS anchor_comment_id,
+  single_anchor_parent_id AS anchor_parent_id,
+  single_anchor_parent_comment_id AS anchor_parent_comment_id,
+  single_anchor_created_utc AS anchor_created_utc,
+  single_anchor_created_ts AS anchor_created_ts,
+  single_anchor_score AS anchor_score,
+  single_anchor_body AS anchor_body,
+  single_anchor_length AS anchor_length,
+  single_anchor_comment_level AS anchor_comment_level,
+  single_anchor_is_top_level AS anchor_is_top_level,
+  single_anchor_subreddit_political_status AS anchor_subreddit_political_status,
+  single_anchor_subreddit_political_comments_percent AS anchor_subreddit_political_comments_percent,
+  single_anchor_subreddit_ci_95 AS anchor_subreddit_ci_95,
+  single_anchor_score_segment AS anchor_score_segment,
+  single_anchor_subreddit_mean_score AS anchor_subreddit_mean_score,
+  single_anchor_subreddit_sd_score AS anchor_subreddit_sd_score,
+  single_anchor_user_subreddit_mean_score AS anchor_user_subreddit_mean_score,
+  single_anchor_user_subreddit_sd_score AS anchor_user_subreddit_sd_score,
+
+  CAST(NULL AS STRING) AS prior_comment_fullname,
+  CAST(NULL AS STRING) AS prior_comment_id,
+  CAST(NULL AS STRING) AS prior_subreddit,
+  CAST(NULL AS STRING) AS prior_post_fullname,
+  CAST(NULL AS STRING) AS prior_post_id,
+  CAST(NULL AS STRING) AS prior_parent_id,
+  CAST(NULL AS STRING) AS prior_parent_comment_id,
+  CAST(NULL AS STRING) AS prior_comment_level,
+  CAST(NULL AS INT64) AS prior_comment_score,
+  CAST(NULL AS STRING) AS prior_comment_body,
+  CAST(NULL AS INT64) AS prior_comment_length,
+  CAST(NULL AS INT64) AS prior_created_utc,
+  CAST(NULL AS TIMESTAMP) AS prior_created_ts,
+  CAST(NULL AS INT64) AS seconds_before_entry,
+  CAST(NULL AS STRING) AS prior_subreddit_political_status,
+  CAST(NULL AS FLOAT64) AS prior_subreddit_political_comments_percent,
+  CAST(NULL AS FLOAT64) AS prior_subreddit_ci_95,
+  CAST(NULL AS BOOL) AS prior_is_same_level_as_entry,
+  CAST(NULL AS STRING) AS prior_score_segment,
+  CAST(NULL AS FLOAT64) AS prior_subreddit_mean_score,
+  CAST(NULL AS FLOAT64) AS prior_subreddit_sd_score,
+  CAST(NULL AS FLOAT64) AS prior_user_subreddit_mean_score,
+  CAST(NULL AS FLOAT64) AS prior_user_subreddit_sd_score,
+
+  CAST(NULL AS INT64) AS n_total_prior_in_window,
+  CAST(NULL AS INT64) AS n_prior_analytic_category,
+  CAST(NULL AS INT64) AS n_prior_non_analytic_category,
+  CAST(NULL AS INT64) AS n_prior_same_target_different_thread,
+  CAST(NULL AS INT64) AS n_prior_different_political,
+  CAST(NULL AS INT64) AS n_prior_nonpolitical,
+  CAST(NULL AS INT64) AS n_prior_other_unmeasured,
+  CAST(NULL AS INT64) AS n_distinct_prior_subreddits,
+  CAST(NULL AS INT64) AS n_distinct_prior_threads,
+  CAST(NULL AS INT64) AS min_seconds_before_entry,
+  CAST(NULL AS INT64) AS max_seconds_before_entry,
+  CAST(NULL AS FLOAT64) AS mean_seconds_before_entry,
+  CAST(NULL AS INT64) AS n_non_category_comments_in_window,
+  CAST(NULL AS INT64) AS sum_non_category_scores,
+  CAST(NULL AS FLOAT64) AS mean_non_category_score,
+  CAST(NULL AS INT64) AS min_non_category_score,
+  CAST(NULL AS INT64) AS max_non_category_score,
+  CAST(NULL AS INT64) AS n_non_category_below_1
+FROM pair_wide
+
+UNION ALL
+
+SELECT
+  sampled_pair_id,
+  analysis_sample_type,
+  sampled_rank_within_target_context_bin,
+  pair_candidate_id,
+  comparison_implementation,
+  multi_definition,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  multi_relative_to_single,
+  pairing_gap_seconds,
+  single_conversation_candidate_id,
+  multi_conversation_candidate_id,
+  'multi_conversation' AS conversation_type,
+  TRUE AS is_multi_conversation,
+
+  multi_post_fullname AS post_fullname,
+  multi_post_id AS post_id,
+  multi_anchor_comment_fullname AS anchor_comment_fullname,
+  multi_anchor_comment_id AS anchor_comment_id,
+  multi_anchor_parent_id AS anchor_parent_id,
+  multi_anchor_parent_comment_id AS anchor_parent_comment_id,
+  multi_anchor_created_utc AS anchor_created_utc,
+  multi_anchor_created_ts AS anchor_created_ts,
+  multi_anchor_score AS anchor_score,
+  multi_anchor_body AS anchor_body,
+  multi_anchor_length AS anchor_length,
+  multi_anchor_comment_level AS anchor_comment_level,
+  multi_anchor_is_top_level AS anchor_is_top_level,
+  multi_anchor_subreddit_political_status AS anchor_subreddit_political_status,
+  multi_anchor_subreddit_political_comments_percent AS anchor_subreddit_political_comments_percent,
+  multi_anchor_subreddit_ci_95 AS anchor_subreddit_ci_95,
+  multi_anchor_score_segment AS anchor_score_segment,
+  multi_anchor_subreddit_mean_score AS anchor_subreddit_mean_score,
+  multi_anchor_subreddit_sd_score AS anchor_subreddit_sd_score,
+  multi_anchor_user_subreddit_mean_score AS anchor_user_subreddit_mean_score,
+  multi_anchor_user_subreddit_sd_score AS anchor_user_subreddit_sd_score,
+
+  prior_comment_fullname,
+  prior_comment_id,
+  prior_subreddit,
+  prior_post_fullname,
+  prior_post_id,
+  prior_parent_id,
+  prior_parent_comment_id,
+  prior_comment_level,
+  prior_comment_score,
+  prior_comment_body,
+  prior_comment_length,
+  prior_created_utc,
+  prior_created_ts,
+  seconds_before_entry,
+  prior_subreddit_political_status,
+  prior_subreddit_political_comments_percent,
+  prior_subreddit_ci_95,
+  prior_is_same_level_as_entry,
+  prior_score_segment,
+  prior_subreddit_mean_score,
+  prior_subreddit_sd_score,
+  prior_user_subreddit_mean_score,
+  prior_user_subreddit_sd_score,
+
+  n_total_prior_in_window,
+  n_prior_analytic_category,
+  n_prior_non_analytic_category,
+  n_prior_same_target_different_thread,
+  n_prior_different_political,
+  n_prior_nonpolitical,
+  n_prior_other_unmeasured,
+  n_distinct_prior_subreddits,
+  n_distinct_prior_threads,
+  min_seconds_before_entry,
+  max_seconds_before_entry,
+  mean_seconds_before_entry,
+  n_non_category_comments_in_window,
+  sum_non_category_scores,
+  mean_non_category_score,
+  min_non_category_score,
+  max_non_category_score,
+  n_non_category_below_1
+FROM pair_wide;
+
+
+-- ============================================================
+-- 9. Comment-role map and unique Colab connective-language input.
+--
+-- The role map retains every pair-level reference. The input table deduplicates
+-- text by comment_fullname, so a Colab scorer can process each raw comment at
+-- most once and later join its output back by comment identifier.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sampled_comment_roles_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY comparison_implementation, multi_definition, comment_role, comment_fullname
+AS
+SELECT
+  comparison_implementation,
+  multi_definition,
+  sampled_pair_id,
+  analysis_sample_type,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  conversation_type,
+  'anchor' AS comment_role,
+  anchor_comment_fullname AS comment_fullname,
+  anchor_comment_id AS comment_id,
+  target_subreddit AS comment_subreddit,
+  anchor_created_utc AS comment_created_utc,
+  anchor_created_ts AS comment_created_ts,
+  anchor_score AS comment_score,
+  anchor_body AS comment_body,
+  anchor_length AS comment_length,
+  anchor_comment_level AS comment_level,
+  anchor_subreddit_political_status AS comment_subreddit_political_status
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  comparison_implementation,
+  multi_definition,
+  sampled_pair_id,
+  analysis_sample_type,
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+  conversation_type,
+  'designated_prior' AS comment_role,
+  prior_comment_fullname AS comment_fullname,
+  prior_comment_id AS comment_id,
+  prior_subreddit AS comment_subreddit,
+  prior_created_utc AS comment_created_utc,
+  prior_created_ts AS comment_created_ts,
+  prior_comment_score AS comment_score,
+  prior_comment_body AS comment_body,
+  prior_comment_length AS comment_length,
+  prior_comment_level AS comment_level,
+  prior_subreddit_political_status AS comment_subreddit_political_status
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+WHERE is_multi_conversation;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_connective_language_comment_input_v2_cumulative_def1_${RUN_ID}`
+CLUSTER BY comment_subreddit, comment_created_utc
+AS
+SELECT
+  comment_fullname,
+  ANY_VALUE(comment_id) AS comment_id,
+  ANY_VALUE(author) AS author,
+  ANY_VALUE(comment_subreddit) AS comment_subreddit,
+  ANY_VALUE(comment_created_utc) AS comment_created_utc,
+  ANY_VALUE(comment_created_ts) AS comment_created_ts,
+  ANY_VALUE(comment_score) AS comment_score,
+  ANY_VALUE(comment_body) AS comment_body,
+  ANY_VALUE(comment_length) AS comment_length,
+  ANY_VALUE(comment_level) AS comment_level,
+  ANY_VALUE(comment_subreddit_political_status) AS comment_subreddit_political_status,
+  COUNT(*) AS n_role_rows,
+  COUNT(DISTINCT CONCAT(comparison_implementation, ':', multi_definition, ':', sampled_pair_id)) AS n_distinct_pair_references,
+  ARRAY_AGG(DISTINCT comment_role) AS observed_comment_roles,
+  ARRAY_AGG(DISTINCT comparison_implementation) AS source_comparison_implementations,
+  ARRAY_AGG(DISTINCT multi_definition) AS source_definitions
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sampled_comment_roles_v2_cumulative_def1_${RUN_ID}`
+WHERE comment_fullname IS NOT NULL
+  AND comment_body IS NOT NULL
+  AND TRIM(comment_body) != ''
+GROUP BY comment_fullname;
+
+
+-- ============================================================
+-- 10. Audits.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_census_v2_cumulative_def1_${RUN_ID}`
+AS
+WITH definitions AS (
+  SELECT
+    'legacy_bin_local' AS comparison_implementation,
+    'def1_exclusive_singleton' AS multi_definition
+  UNION ALL
+  SELECT
+    'legacy_bin_local',
+    'def2_nonexclusive_immediate'
+  UNION ALL
+  SELECT
+    'legacy_bin_local',
+    'def3_inclusive_any'
+  UNION ALL
+  SELECT
+    'cumulative_lookback',
+    'def1_cumulative_exclusive_singleton'
+),
+contexts AS (
+  SELECT 'same_target_subreddit_different_thread' AS prior_context_type
+  UNION ALL SELECT 'different_political_subreddit'
+  UNION ALL SELECT 'nonpolitical_subreddit'
+),
+cells AS (
+  SELECT
+    d.comparison_implementation,
+    d.multi_definition,
+    t.target_rank,
+    t.target_subreddit,
+    b.window_start_minutes,
+    b.window_end_minutes,
+    b.window_label,
+    c.prior_context_type
+  FROM definitions AS d
+  CROSS JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+  CROSS JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_window_bins_${RUN_ID}` AS b
+  CROSS JOIN contexts AS c
+),
+multi_counts AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type,
+    COUNT(*) AS n_multi_candidates
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_candidate_keys_v2_cumulative_def1_${RUN_ID}`
+  GROUP BY 1, 2, 3, 4, 5, 6
+),
+matched_counts AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type,
+    COUNT(*) AS n_multi_candidates_with_nearest_single
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_matched_multi_candidates_v2_cumulative_def1_${RUN_ID}`
+  GROUP BY 1, 2, 3, 4, 5, 6
+),
+pool_counts AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type,
+    COUNT(*) AS n_author_cell_pair_candidates
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_v2_cumulative_def1_${RUN_ID}`
+  GROUP BY 1, 2, 3, 4, 5, 6
+),
+nonoverlap_counts AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type,
+    COUNT(*) AS n_nonoverlap_pair_candidates
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_nonoverlap_v2_cumulative_def1_${RUN_ID}`
+  GROUP BY 1, 2, 3, 4, 5, 6
+),
+sample_counts AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type,
+    COUNT(*) AS n_sampled_pairs,
+    COUNT(DISTINCT author) AS n_sampled_authors
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+  GROUP BY 1, 2, 3, 4, 5, 6
+)
+SELECT
+  cells.*,
+  P_PAIRS_PER_TARGET_CONTEXT_BIN AS requested_pairs_per_cell,
+  COALESCE(multi_counts.n_multi_candidates, 0) AS n_multi_candidates,
+  COALESCE(matched_counts.n_multi_candidates_with_nearest_single, 0)
+    AS n_multi_candidates_with_nearest_single,
+  COALESCE(pool_counts.n_author_cell_pair_candidates, 0)
+    AS n_author_cell_pair_candidates,
+  COALESCE(nonoverlap_counts.n_nonoverlap_pair_candidates, 0)
+    AS n_nonoverlap_pair_candidates,
+  COALESCE(sample_counts.n_sampled_pairs, 0) AS n_sampled_pairs,
+  COALESCE(sample_counts.n_sampled_authors, 0) AS n_sampled_authors,
+  SAFE_DIVIDE(
+    COALESCE(sample_counts.n_sampled_pairs, 0),
+    P_PAIRS_PER_TARGET_CONTEXT_BIN
+  ) AS sample_fill_share
+FROM cells
+LEFT JOIN multi_counts
+  USING (
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type
+  )
+LEFT JOIN matched_counts
+  USING (
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type
+  )
+LEFT JOIN pool_counts
+  USING (
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type
+  )
+LEFT JOIN nonoverlap_counts
+  USING (
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type
+  )
+LEFT JOIN sample_counts
+  USING (
+    comparison_implementation,
+    multi_definition,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    prior_context_type
+  );
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_gap_summary_v2_cumulative_def1_${RUN_ID}`
+AS
+SELECT
+  comparison_implementation,
+  multi_definition,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  COUNT(*) AS n_sampled_pairs,
+  MIN(pairing_gap_seconds) AS min_pairing_gap_seconds,
+  APPROX_QUANTILES(pairing_gap_seconds, 100)[OFFSET(25)] AS p25_pairing_gap_seconds,
+  APPROX_QUANTILES(pairing_gap_seconds, 100)[OFFSET(50)] AS median_pairing_gap_seconds,
+  APPROX_QUANTILES(pairing_gap_seconds, 100)[OFFSET(75)] AS p75_pairing_gap_seconds,
+  MAX(pairing_gap_seconds) AS max_pairing_gap_seconds,
+  AVG(pairing_gap_seconds) AS mean_pairing_gap_seconds,
+  COUNTIF(multi_relative_to_single = 'before_single') AS n_multi_before_single,
+  COUNTIF(multi_relative_to_single = 'after_single') AS n_multi_after_single
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+GROUP BY 1, 2, 3, 4, 5, 6;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_comment_role_summary_v2_cumulative_def1_${RUN_ID}`
+AS
+SELECT
+  comparison_implementation,
+  multi_definition,
+  comment_role,
+  COUNT(*) AS n_role_rows,
+  COUNT(DISTINCT comment_fullname) AS n_distinct_comments,
+  COUNT(DISTINCT sampled_pair_id) AS n_distinct_pairs,
+  COUNTIF(comment_body IS NULL OR TRIM(comment_body) = '') AS n_missing_or_blank_bodies
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sampled_comment_roles_v2_cumulative_def1_${RUN_ID}`
+GROUP BY 1, 2, 3;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_integrity_checks_v2_cumulative_def1_${RUN_ID}`
+AS
+WITH pool_id_check AS (
+  SELECT
+    COUNT(*) - COUNT(DISTINCT pair_candidate_id) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_v2_cumulative_def1_${RUN_ID}`
+),
+sampled_id_check AS (
+  SELECT
+    COUNT(*) - COUNT(DISTINCT sampled_pair_id) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+),
+internal_key_check AS (
+  SELECT
+    COUNTIF(
+      ARRAY_LENGTH(key_comment_fullnames) != ARRAY_LENGTH(
+        ARRAY(
+          SELECT DISTINCT key_comment
+          FROM UNNEST(key_comment_fullnames) AS key_comment
+        )
+      )
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+),
+reused_key_check AS (
+  SELECT
+    COUNTIF(n_pairs_using_comment > 1) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM (
+    SELECT
+      comparison_implementation,
+      multi_definition,
+      key_comment_fullname,
+      COUNT(*) AS n_pairs_using_comment
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`,
+    UNNEST(key_comment_fullnames) AS key_comment_fullname
+    GROUP BY 1, 2, 3
+  )
+),
+gap_check AS (
+  SELECT
+    COUNTIF(pairing_gap_seconds < 0 OR pairing_gap_seconds > P_MAX_PAIR_GAP_SECONDS)
+      AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+),
+quota_check AS (
+  SELECT
+    COUNTIF(n_sampled_pairs > P_PAIRS_PER_TARGET_CONTEXT_BIN) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_census_v2_cumulative_def1_${RUN_ID}`
+),
+conversation_pair_check AS (
+  SELECT
+    COUNTIF(n_conversations != 2) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM (
+    SELECT
+      sampled_pair_id,
+      COUNT(*) AS n_conversations
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+    GROUP BY sampled_pair_id
+  )
+),
+conversation_key_check AS (
+  SELECT
+    COUNTIF(
+      n_authors != 1
+      OR n_targets != 1
+      OR n_bins != 1
+      OR n_contexts != 1
+      OR n_definitions != 1
+      OR n_implementations != 1
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM (
+    SELECT
+      sampled_pair_id,
+      COUNT(DISTINCT author) AS n_authors,
+      COUNT(DISTINCT target_subreddit) AS n_targets,
+      COUNT(DISTINCT CONCAT(CAST(window_start_minutes AS STRING), ':', CAST(window_end_minutes AS STRING))) AS n_bins,
+      COUNT(DISTINCT prior_context_type) AS n_contexts,
+      COUNT(DISTINCT multi_definition) AS n_definitions,
+      COUNT(DISTINCT comparison_implementation) AS n_implementations
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+    GROUP BY sampled_pair_id
+  )
+),
+comparison_stream_check AS (
+  SELECT
+    COUNTIF(
+      (comparison_implementation = 'legacy_bin_local'
+        AND multi_definition NOT IN (
+          'def1_exclusive_singleton',
+          'def2_nonexclusive_immediate',
+          'def3_inclusive_any'
+        ))
+      OR (
+        comparison_implementation = 'cumulative_lookback'
+        AND multi_definition != 'def1_cumulative_exclusive_singleton'
+      )
+      OR comparison_implementation NOT IN ('legacy_bin_local', 'cumulative_lookback')
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+),
+cumulative_reference_check AS (
+  SELECT
+    COUNTIF(
+      comparison_implementation = 'cumulative_lookback'
+      AND (
+        NOT STARTS_WITH(single_conversation_candidate_id, 'single_cumulative:')
+        OR NOT STARTS_WITH(multi_conversation_candidate_id, 'def1_cumulative:')
+      )
+    ) AS n_violations,
+    COUNTIF(comparison_implementation = 'cumulative_lookback') AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`
+),
+role_body_check AS (
+  SELECT
+    COUNTIF(comment_body IS NULL OR TRIM(comment_body) = '') AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sampled_comment_roles_v2_cumulative_def1_${RUN_ID}`
+),
+underfilled_cells AS (
+  SELECT
+    COUNTIF(n_sampled_pairs < P_PAIRS_PER_TARGET_CONTEXT_BIN) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_census_v2_cumulative_def1_${RUN_ID}`
+),
+empty_cells AS (
+  SELECT
+    COUNTIF(n_sampled_pairs = 0) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_census_v2_cumulative_def1_${RUN_ID}`
+)
+
+SELECT
+  'pair_candidate_pool' AS check_group,
+  'pair_candidate_ids_are_unique' AS check_name,
+  'critical' AS severity,
+  n_violations,
+  n_units_checked,
+  'Each retained author-cell pairing candidate must have a unique deterministic ID.' AS detail,
+  n_violations = 0 AS passed
+FROM pool_id_check
+
+UNION ALL
+
+SELECT
+  'sampled_pairs',
+  'sampled_pair_ids_are_unique',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Every sampled pair must have one unique analysis identifier.',
+  n_violations = 0
+FROM sampled_id_check
+
+UNION ALL
+
+SELECT
+  'sampled_pairs',
+  'pair_key_comments_are_internally_distinct',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Single anchor, multi anchor, and designated prior must be distinct within each pair.',
+  n_violations = 0
+FROM internal_key_check
+
+UNION ALL
+
+SELECT
+  'sampled_pairs',
+  'no_comment_key_reused_within_implementation_definition',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Comment keys cannot appear in more than one selected pair within a comparison implementation and definition.',
+  n_violations = 0
+FROM reused_key_check
+
+UNION ALL
+
+SELECT
+  'matching',
+  'pairing_gaps_respect_configured_maximum',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Nearest single reference must lie within the configured temporal matching gap.',
+  n_violations = 0
+FROM gap_check
+
+UNION ALL
+
+SELECT
+  'sampling',
+  'no_target_context_bin_exceeds_requested_pair_cap',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Target-balanced cells cannot exceed the configured pair quota.',
+  n_violations = 0
+FROM quota_check
+
+UNION ALL
+
+SELECT
+  'selected_conversations',
+  'each_sampled_pair_has_exactly_two_anchor_rows',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Each pair must contain exactly one single and one multi anchor row.',
+  n_violations = 0
+FROM conversation_pair_check
+
+UNION ALL
+
+SELECT
+  'selected_conversations',
+  'paired_rows_share_author_target_bin_context_definition_and_implementation',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Single and multi rows in a pair must share author, target, bin, context, definition, and comparison implementation.',
+  n_violations = 0
+FROM conversation_key_check
+
+UNION ALL
+
+SELECT
+  'comparison_implementation',
+  'sampled_pairs_use_valid_definition_streams',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Legacy definitions must remain in the legacy stream and cumulative Def 1 must remain in the cumulative stream.',
+  n_violations = 0
+FROM comparison_stream_check
+
+UNION ALL
+
+SELECT
+  'comparison_implementation',
+  'cumulative_def1_pairs_use_cumulative_single_and_multi_candidates',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Cumulative Def 1 pairs must reference only cumulative candidate identifiers.',
+  n_violations = 0
+FROM cumulative_reference_check
+
+UNION ALL
+
+SELECT
+  'connective_input',
+  'sampled_comment_roles_have_nonblank_bodies',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'All anchor and designated-prior role rows should retain text for later scoring.',
+  n_violations = 0
+FROM role_body_check
+
+UNION ALL
+
+SELECT
+  'sampling',
+  'target_context_bin_cells_reaching_requested_pair_quota',
+  'warning',
+  n_violations,
+  n_units_checked,
+  'Underfilled cells are retained and should be described in later reporting.',
+  n_violations = 0
+FROM underfilled_cells
+
+UNION ALL
+
+SELECT
+  'sampling',
+  'target_context_bin_cells_with_any_selected_pair',
+  'warning',
+  n_violations,
+  n_units_checked,
+  'Cells with no selected pair should be reviewed before target-level analyses.',
+  n_violations = 0
+FROM empty_cells;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_run_summary_v2_cumulative_def1_${RUN_ID}`
+AS
+SELECT
+  P_RUN_ID AS run_id,
+  P_SEED AS seed,
+  P_PAIRS_PER_TARGET_CONTEXT_BIN AS requested_pairs_per_target_context_bin,
+  P_MAX_PAIR_GAP_DAYS AS max_pair_gap_days,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_candidate_keys_v2_cumulative_def1_${RUN_ID}`)
+    AS n_multi_candidate_rows,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_multi_anchor_events_v2_cumulative_def1_${RUN_ID}`)
+    AS n_unique_multi_anchor_events,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_nearest_single_v2_cumulative_def1_${RUN_ID}`)
+    AS n_multi_anchor_events_with_nearest_single,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_matched_multi_candidates_v2_cumulative_def1_${RUN_ID}`)
+    AS n_multi_candidates_with_nearest_single,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_v2_cumulative_def1_${RUN_ID}`)
+    AS n_author_cell_pair_candidates,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pair_candidate_pool_nonoverlap_v2_cumulative_def1_${RUN_ID}`)
+    AS n_nonoverlap_pair_candidates,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`)
+    AS n_sampled_pairs,
+  (SELECT COUNT(DISTINCT author) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sample_pairs_target_balanced_v2_cumulative_def1_${RUN_ID}`)
+    AS n_sampled_authors,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`)
+    AS n_selected_conversation_rows,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_connective_language_comment_input_v2_cumulative_def1_${RUN_ID}`)
+    AS n_unique_connective_language_comments,
+  (
+    SELECT COUNT(*)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_integrity_checks_v2_cumulative_def1_${RUN_ID}`
+    WHERE severity = 'critical' AND NOT passed
+  ) AS n_failed_critical_integrity_checks,
+  (
+    SELECT COUNT(*)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_integrity_checks_v2_cumulative_def1_${RUN_ID}`
+    WHERE severity = 'warning' AND NOT passed
+  ) AS n_failed_warning_integrity_checks,
+  CURRENT_TIMESTAMP() AS created_at;
+
+
+-- ============================================================
+-- 11. Terminal summaries for the BigQuery UI / CLI.
+-- ============================================================
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_run_summary_v2_cumulative_def1_${RUN_ID}`;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_integrity_checks_v2_cumulative_def1_${RUN_ID}`
+ORDER BY severity, check_group, check_name;
+
+SELECT
+  comparison_implementation,
+  multi_definition,
+  window_label,
+  prior_context_type,
+  SUM(n_sampled_pairs) AS n_sampled_pairs,
+  COUNTIF(n_sampled_pairs > 0) AS n_targets_with_support,
+  COUNTIF(n_sampled_pairs = P_PAIRS_PER_TARGET_CONTEXT_BIN) AS n_targets_at_pair_quota,
+  MIN(n_sampled_pairs) AS min_pairs_per_target_cell,
+  MAX(n_sampled_pairs) AS max_pairs_per_target_cell
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_pairing_sampling_census_v2_cumulative_def1_${RUN_ID}`
+GROUP BY comparison_implementation, multi_definition, window_label, prior_context_type
+ORDER BY comparison_implementation, multi_definition, window_label, prior_context_type;

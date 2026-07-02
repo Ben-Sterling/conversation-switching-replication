@@ -1,0 +1,784 @@
+-- ============================================================
+-- 007a_build_expanded_model_features_v2_legacy_def1_vs_cumulative.sql
+--
+-- Purpose:
+--   Construct a model-ready anchor-level table for a direct comparison of
+--   (1) legacy bin-local Def 1 and (2) cumulative-lookback Def 1.
+--
+-- Inputs:
+--   expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}
+--   expanded_connective_language_scored_comment_roles_v2_cumulative_def1_${RUN_ID}
+--   target_expansion_comments_annotated_${RUN_ID}
+--   ${PROJECT_ID}.posts.*
+--
+-- Output unit:
+--   One selected focal anchor. Each retained matched pair contributes exactly
+--   one legacy or cumulative single anchor and one corresponding multi anchor.
+--
+-- This stage intentionally excludes legacy Def 2 and Def 3. It preserves a
+--   `comparison_implementation` field so the two Def 1 designs remain
+--   separate analytic streams throughout feature construction and modeling.
+-- ============================================================
+
+DECLARE P_START_MONTH STRING DEFAULT '${START_MONTH}';
+DECLARE P_END_MONTH STRING DEFAULT '${END_MONTH}';
+DECLARE P_RUN_ID STRING DEFAULT '${RUN_ID}';
+
+
+-- ============================================================
+-- 1. Anchor-level model features
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+PARTITION BY DATE(anchor_created_ts)
+CLUSTER BY comparison_implementation, multi_definition, target_subreddit, author
+AS
+WITH selected AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+  WHERE (
+    comparison_implementation = 'legacy_bin_local'
+    AND multi_definition = 'def1_exclusive_singleton'
+  )
+  OR (
+    comparison_implementation = 'cumulative_lookback'
+    AND multi_definition = 'def1_cumulative_exclusive_singleton'
+  )
+),
+
+anchor_scores AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    conversation_type,
+    comment_fullname AS anchor_comment_fullname,
+    connective_language AS anchor_connective_language,
+    connective_language_prob AS anchor_connective_language_prob,
+    clean_word_len AS anchor_connective_clean_word_len,
+    raw_char_len AS anchor_connective_raw_char_len,
+    was_truncated AS anchor_connective_was_truncated,
+    has_nonempty_clean_text AS anchor_connective_has_nonempty_clean_text
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_connective_language_scored_comment_roles_v2_cumulative_def1_${RUN_ID}`
+  WHERE comment_role = 'anchor'
+),
+
+prior_scores AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    comment_fullname AS prior_comment_fullname,
+    connective_language AS prior_connective_language,
+    connective_language_prob AS prior_connective_language_prob,
+    clean_word_len AS prior_connective_clean_word_len,
+    raw_char_len AS prior_connective_raw_char_len,
+    was_truncated AS prior_connective_was_truncated,
+    has_nonempty_clean_text AS prior_connective_has_nonempty_clean_text
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_connective_language_scored_comment_roles_v2_cumulative_def1_${RUN_ID}`
+  WHERE comment_role = 'designated_prior'
+),
+
+needed_posts AS (
+  SELECT DISTINCT post_fullname
+  FROM selected
+  WHERE post_fullname IS NOT NULL
+),
+
+post_metadata AS (
+  SELECT
+    CONCAT('t3_', p.id) AS post_fullname,
+    p.id AS post_id,
+    LOWER(TRIM(p.subreddit)) AS post_subreddit,
+    p.author AS post_author,
+    CAST(ROUND(SAFE_CAST(p.created_utc AS FLOAT64)) AS INT64) AS post_created_utc,
+    TIMESTAMP_SECONDS(CAST(ROUND(SAFE_CAST(p.created_utc AS FLOAT64)) AS INT64))
+      AS post_created_ts,
+    p.title AS post_title,
+    LENGTH(COALESCE(p.title, '')) AS post_title_length,
+    SAFE_CAST(p.score AS INT64) AS post_score,
+    SAFE_CAST(p.num_comments AS INT64) AS post_num_comments,
+    p.link_flair_text AS post_link_flair_text,
+    p.over_18 AS post_over_18,
+    p.stickied AS post_stickied,
+    p.distinguished AS post_distinguished,
+    _TABLE_SUFFIX AS post_month_suffix
+  FROM `${PROJECT_ID}.posts.*` AS p
+  JOIN needed_posts AS n
+    ON CONCAT('t3_', p.id) = n.post_fullname
+  WHERE _TABLE_SUFFIX BETWEEN P_START_MONTH AND P_END_MONTH
+    AND p.id IS NOT NULL
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY CONCAT('t3_', p.id)
+    ORDER BY _TABLE_SUFFIX ASC
+  ) = 1
+),
+
+later_same_thread_comments AS (
+  SELECT
+    a.comparison_implementation,
+    a.multi_definition,
+    a.sampled_pair_id,
+    a.conversation_type,
+    a.anchor_comment_fullname,
+    COUNT(c.comment_fullname) AS n_later_comments_in_conversation,
+    MIN(c.created_utc) AS next_comment_utc,
+    MIN(c.created_ts) AS next_comment_ts
+  FROM selected AS a
+  LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    ON c.author = a.author
+   AND c.post_fullname = a.post_fullname
+   AND c.created_utc > a.anchor_created_utc
+  GROUP BY 1, 2, 3, 4, 5
+)
+
+SELECT
+  s.* EXCEPT(anchor_body, prior_comment_body),
+
+  a.anchor_connective_language,
+  a.anchor_connective_language_prob,
+  a.anchor_connective_clean_word_len,
+  a.anchor_connective_raw_char_len,
+  a.anchor_connective_was_truncated,
+  a.anchor_connective_has_nonempty_clean_text,
+
+  pr.prior_connective_language,
+  pr.prior_connective_language_prob,
+  pr.prior_connective_clean_word_len,
+  pr.prior_connective_raw_char_len,
+  pr.prior_connective_was_truncated,
+  pr.prior_connective_has_nonempty_clean_text,
+
+  pm.post_subreddit,
+  pm.post_author,
+  pm.post_created_utc,
+  pm.post_created_ts,
+  pm.post_title,
+  pm.post_title_length,
+  pm.post_score,
+  pm.post_num_comments,
+  pm.post_link_flair_text,
+  pm.post_over_18,
+  pm.post_stickied,
+  pm.post_distinguished,
+
+  COALESCE(l.n_later_comments_in_conversation, 0) AS n_later_comments_in_conversation,
+  COALESCE(l.n_later_comments_in_conversation, 0) > 0
+    AS commented_again_in_conversation,
+  l.next_comment_utc,
+  l.next_comment_ts,
+  CASE
+    WHEN l.next_comment_utc IS NULL THEN NULL
+    ELSE l.next_comment_utc - s.anchor_created_utc
+  END AS next_comment_seconds_after_anchor,
+
+  EXTRACT(HOUR FROM s.anchor_created_ts) AS anchor_hour_utc,
+  FORMAT_TIMESTAMP('%Y-%m', s.anchor_created_ts) AS anchor_year_month,
+
+  SAFE_DIVIDE(
+    CAST(s.anchor_score AS FLOAT64) - s.anchor_subreddit_mean_score,
+    NULLIF(s.anchor_subreddit_sd_score, 0)
+  ) AS anchor_score_subreddit_z,
+
+  SAFE_DIVIDE(
+    CAST(s.prior_comment_score AS FLOAT64) - s.prior_subreddit_mean_score,
+    NULLIF(s.prior_subreddit_sd_score, 0)
+  ) AS prior_score_subreddit_z
+
+FROM selected AS s
+LEFT JOIN anchor_scores AS a
+  ON s.comparison_implementation = a.comparison_implementation
+ AND s.multi_definition = a.multi_definition
+ AND s.sampled_pair_id = a.sampled_pair_id
+ AND s.conversation_type = a.conversation_type
+ AND s.anchor_comment_fullname = a.anchor_comment_fullname
+LEFT JOIN prior_scores AS pr
+  ON s.comparison_implementation = pr.comparison_implementation
+ AND s.multi_definition = pr.multi_definition
+ AND s.sampled_pair_id = pr.sampled_pair_id
+ AND s.prior_comment_fullname = pr.prior_comment_fullname
+LEFT JOIN post_metadata AS pm
+  ON s.post_fullname = pm.post_fullname
+LEFT JOIN later_same_thread_comments AS l
+  ON s.comparison_implementation = l.comparison_implementation
+ AND s.multi_definition = l.multi_definition
+ AND s.sampled_pair_id = l.sampled_pair_id
+ AND s.conversation_type = l.conversation_type
+ AND s.anchor_comment_fullname = l.anchor_comment_fullname;
+
+
+-- ============================================================
+-- 2. Feature and coverage audits
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_audit_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+AS
+SELECT
+  comparison_implementation,
+  multi_definition,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  conversation_type,
+
+  COUNT(*) AS n_anchor_rows,
+  COUNT(DISTINCT sampled_pair_id) AS n_sampled_pairs,
+  COUNT(DISTINCT author) AS n_authors,
+
+  COUNTIF(anchor_connective_language_prob IS NULL)
+    AS n_missing_anchor_connective_score,
+  COUNTIF(
+    is_multi_conversation
+    AND prior_connective_language_prob IS NULL
+  ) AS n_missing_prior_connective_score,
+
+  COUNTIF(post_score IS NULL) AS n_missing_post_score,
+  COUNTIF(post_num_comments IS NULL) AS n_missing_post_num_comments,
+  COUNTIF(post_created_ts IS NULL) AS n_missing_post_timestamp,
+
+  COUNTIF(n_later_comments_in_conversation IS NULL)
+    AS n_missing_later_comment_count,
+  AVG(
+    CASE
+      WHEN commented_again_in_conversation IS TRUE THEN 1.0
+      WHEN commented_again_in_conversation IS FALSE THEN 0.0
+      ELSE NULL
+    END
+  ) AS share_commented_again,
+  AVG(n_later_comments_in_conversation) AS mean_n_later_comments,
+
+  AVG(anchor_score) AS mean_anchor_score,
+  AVG(anchor_connective_language_prob) AS mean_anchor_connective_probability,
+  AVG(anchor_length) AS mean_anchor_length
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_integrity_checks_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+AS
+WITH features AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+),
+unique_anchor_rows AS (
+  SELECT
+    COUNT(*) - COUNT(DISTINCT CONCAT(
+      comparison_implementation, ':', multi_definition, ':',
+      sampled_pair_id, ':', conversation_type
+    )) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM features
+),
+two_rows_per_pair AS (
+  SELECT
+    COUNTIF(n_rows != 2 OR n_single != 1 OR n_multi != 1) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM (
+    SELECT
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      COUNT(*) AS n_rows,
+      COUNTIF(conversation_type = 'single_conversation') AS n_single,
+      COUNTIF(conversation_type = 'multi_conversation') AS n_multi
+    FROM features
+    GROUP BY 1, 2, 3
+  )
+),
+valid_streams AS (
+  SELECT
+    COUNTIF(
+      NOT (
+        (comparison_implementation = 'legacy_bin_local'
+          AND multi_definition = 'def1_exclusive_singleton')
+        OR
+        (comparison_implementation = 'cumulative_lookback'
+          AND multi_definition = 'def1_cumulative_exclusive_singleton')
+      )
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM features
+),
+pair_key_consistency AS (
+  SELECT
+    COUNTIF(
+      n_authors != 1 OR n_targets != 1 OR n_windows != 1 OR n_contexts != 1
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM (
+    SELECT
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      COUNT(DISTINCT author) AS n_authors,
+      COUNT(DISTINCT target_subreddit) AS n_targets,
+      COUNT(DISTINCT CONCAT(window_start_minutes, ':', window_end_minutes)) AS n_windows,
+      COUNT(DISTINCT prior_context_type) AS n_contexts
+    FROM features
+    GROUP BY 1, 2, 3
+  )
+),
+prior_presence AS (
+  SELECT
+    COUNTIF(
+      (is_multi_conversation AND prior_comment_fullname IS NULL)
+      OR
+      (NOT is_multi_conversation AND prior_comment_fullname IS NOT NULL)
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM features
+),
+later_comment_count_validity AS (
+  SELECT
+    COUNTIF(
+      n_later_comments_in_conversation IS NULL
+      OR n_later_comments_in_conversation < 0
+      OR (
+        next_comment_utc IS NOT NULL
+        AND next_comment_utc <= anchor_created_utc
+      )
+    ) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM features
+),
+anchor_score_coverage AS (
+  SELECT
+    COUNTIF(anchor_connective_language_prob IS NULL) AS n_violations,
+    COUNT(*) AS n_units_checked
+  FROM features
+),
+prior_score_coverage AS (
+  SELECT
+    COUNTIF(
+      is_multi_conversation
+      AND prior_connective_language_prob IS NULL
+    ) AS n_violations,
+    COUNTIF(is_multi_conversation) AS n_units_checked
+  FROM features
+)
+SELECT
+  'feature_rows' AS check_group,
+  'selected_anchor_rows_are_unique' AS check_name,
+  'critical' AS severity,
+  n_violations,
+  n_units_checked,
+  'One feature row per implementation × definition × pair × conversation condition.' AS detail,
+  n_violations = 0 AS passed
+FROM unique_anchor_rows
+
+UNION ALL
+
+SELECT
+  'pair_structure',
+  'each_pair_has_exactly_one_single_and_one_multi_anchor',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Each pair must contain exactly one single and one multi anchor.',
+  n_violations = 0
+FROM two_rows_per_pair
+
+UNION ALL
+
+SELECT
+  'comparison_implementation',
+  'only_legacy_def1_and_cumulative_def1_streams_are_retained',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Feature table should contain only the designated legacy Def 1 and cumulative Def 1 streams.',
+  n_violations = 0
+FROM valid_streams
+
+UNION ALL
+
+SELECT
+  'pair_structure',
+  'paired_rows_share_author_target_window_and_context',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Single and multi rows in a pair must share author, target, bin, and context.',
+  n_violations = 0
+FROM pair_key_consistency
+
+UNION ALL
+
+SELECT
+  'prior_structure',
+  'prior_fields_are_present_only_for_multi_rows',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Multi rows require a designated prior. Single rows should not retain a prior.',
+  n_violations = 0
+FROM prior_presence
+
+UNION ALL
+
+SELECT
+  'behavioral_outcome',
+  'later_comment_fields_are_temporally_valid',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'Later same-thread comments must occur after the focal anchor.',
+  n_violations = 0
+FROM later_comment_count_validity
+
+UNION ALL
+
+SELECT
+  'connective_language',
+  'all_anchor_rows_have_connective_scores',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'All selected anchor texts should have connective-language scores.',
+  n_violations = 0
+FROM anchor_score_coverage
+
+UNION ALL
+
+SELECT
+  'connective_language',
+  'all_multi_prior_rows_have_connective_scores',
+  'critical',
+  n_violations,
+  n_units_checked,
+  'All selected designated-prior texts should have connective-language scores.',
+  n_violations = 0
+FROM prior_score_coverage;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_run_summary_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+AS
+SELECT
+  P_RUN_ID AS run_id,
+  P_START_MONTH AS start_month,
+  P_END_MONTH AS end_month,
+  (
+    SELECT COUNT(*)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_anchor_rows,
+  (
+    SELECT COUNT(DISTINCT CONCAT(
+      comparison_implementation, ':', multi_definition, ':', sampled_pair_id
+    ))
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_sampled_pairs,
+  (
+    SELECT COUNT(DISTINCT author)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_authors,
+  (
+    SELECT COUNTIF(commented_again_in_conversation)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_anchor_rows_with_later_same_thread_comment,
+  (
+    SELECT COUNTIF(anchor_connective_language_prob IS NULL)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_missing_anchor_connective_scores,
+  (
+    SELECT COUNTIF(
+      is_multi_conversation
+      AND prior_connective_language_prob IS NULL
+    )
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  ) AS n_missing_prior_connective_scores,
+  (
+    SELECT COUNT(*)
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_integrity_checks_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+    WHERE severity = 'critical' AND NOT passed
+  ) AS n_failed_critical_integrity_checks,
+  CURRENT_TIMESTAMP() AS created_at;
+
+
+-- ============================================================
+-- 3. Terminal summaries
+-- ============================================================
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_run_summary_v2_legacy_def1_vs_cumulative_${RUN_ID}`;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_feature_integrity_checks_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+ORDER BY severity, check_group, check_name;
+
+-- =====================================================================
+-- PRIOR_FEEDBACK_EXTENSION_V1
+-- Cumulative Def. 1 author-by-prior-subreddit feedback features
+--
+-- This extension intentionally remains inside Stage 007. It uses the
+-- selected-author comment universe built in Stage 001, so no additional
+-- canonical SQL stage is introduced.
+--
+-- Estimand:
+-- Among cumulative-lookback Def. 1 multi-conversation anchors, does the
+-- designated prior comment's reception relative to the same author's earlier
+-- reception in the same prior subreddit predict subsequent anchor outcomes?
+--
+-- Historical baselines are left-truncated at P_START_MONTH because the public
+-- selected-author comment universe begins at that configured month.
+-- =====================================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_${RUN_ID}`
+PARTITION BY DATE(anchor_created_ts)
+CLUSTER BY window_end_minutes, target_subreddit, author
+AS
+WITH feedback_rows AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  WHERE comparison_implementation = 'cumulative_lookback'
+    AND multi_definition = 'def1_cumulative_exclusive_singleton'
+    AND conversation_type = 'multi_conversation'
+    AND author IS NOT NULL
+    AND prior_subreddit IS NOT NULL
+    AND prior_comment_fullname IS NOT NULL
+    AND prior_created_utc IS NOT NULL
+    AND prior_comment_score IS NOT NULL
+),
+
+prior_events AS (
+  SELECT DISTINCT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    anchor_comment_fullname,
+    author,
+    LOWER(TRIM(prior_subreddit)) AS prior_subreddit,
+    prior_comment_fullname,
+    prior_created_utc
+  FROM feedback_rows
+),
+
+historical_author_subreddit_comments AS (
+  SELECT
+    e.comparison_implementation,
+    e.multi_definition,
+    e.sampled_pair_id,
+    e.anchor_comment_fullname,
+    e.author,
+    e.prior_subreddit,
+    e.prior_comment_fullname,
+    e.prior_created_utc,
+
+    h.comment_fullname AS historical_comment_fullname,
+    h.created_utc AS historical_created_utc,
+    h.comment_score AS historical_comment_score,
+    SIGN(CAST(h.comment_score AS FLOAT64))
+      * POW(ABS(CAST(h.comment_score AS FLOAT64)), 1.0 / 3.0)
+      AS historical_comment_score_cube_root
+  FROM prior_events AS e
+  JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS h
+    ON e.author = h.author
+   AND e.prior_subreddit = LOWER(TRIM(h.subreddit))
+   AND h.created_utc < e.prior_created_utc
+   AND h.comment_fullname != e.prior_comment_fullname
+  WHERE h.comment_score IS NOT NULL
+),
+
+author_subreddit_prior_stats AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    anchor_comment_fullname,
+    author,
+    prior_subreddit,
+    prior_comment_fullname,
+
+    COUNT(*) AS n_author_subreddit_prior_comments,
+    AVG(historical_comment_score_cube_root)
+      AS author_subreddit_mean_prior_score_cube_root,
+    STDDEV_SAMP(historical_comment_score_cube_root)
+      AS author_subreddit_sd_prior_score_cube_root,
+    AVG(CASE WHEN historical_comment_score < 1 THEN 1.0 ELSE 0.0 END)
+      AS author_subreddit_share_prior_below_default,
+    AVG(CASE WHEN historical_comment_score > 1 THEN 1.0 ELSE 0.0 END)
+      AS author_subreddit_share_prior_above_default
+  FROM historical_author_subreddit_comments
+  GROUP BY 1, 2, 3, 4, 5, 6, 7
+),
+
+with_baselines AS (
+  SELECT
+    f.*,
+
+    s.n_author_subreddit_prior_comments,
+    s.author_subreddit_mean_prior_score_cube_root,
+    s.author_subreddit_sd_prior_score_cube_root,
+    s.author_subreddit_share_prior_below_default,
+    s.author_subreddit_share_prior_above_default,
+
+    SIGN(CAST(f.prior_comment_score AS FLOAT64))
+      * POW(ABS(CAST(f.prior_comment_score AS FLOAT64)), 1.0 / 3.0)
+      AS prior_comment_score_cube_root,
+
+    CASE
+      WHEN s.n_author_subreddit_prior_comments >= 1 THEN
+        SIGN(CAST(f.prior_comment_score AS FLOAT64))
+          * POW(ABS(CAST(f.prior_comment_score AS FLOAT64)), 1.0 / 3.0)
+          - s.author_subreddit_mean_prior_score_cube_root
+      ELSE NULL
+    END AS prior_score_cube_root_author_subreddit_deviation,
+
+    CASE
+      WHEN s.n_author_subreddit_prior_comments >= 5
+       AND s.author_subreddit_sd_prior_score_cube_root > 0
+      THEN SAFE_DIVIDE(
+        SIGN(CAST(f.prior_comment_score AS FLOAT64))
+          * POW(ABS(CAST(f.prior_comment_score AS FLOAT64)), 1.0 / 3.0)
+          - s.author_subreddit_mean_prior_score_cube_root,
+        s.author_subreddit_sd_prior_score_cube_root
+      )
+      ELSE NULL
+    END AS prior_score_author_subreddit_z
+  FROM feedback_rows AS f
+  LEFT JOIN author_subreddit_prior_stats AS s
+    ON f.comparison_implementation = s.comparison_implementation
+   AND f.multi_definition = s.multi_definition
+   AND f.sampled_pair_id = s.sampled_pair_id
+   AND f.anchor_comment_fullname = s.anchor_comment_fullname
+   AND f.author = s.author
+   AND LOWER(TRIM(f.prior_subreddit)) = s.prior_subreddit
+   AND f.prior_comment_fullname = s.prior_comment_fullname
+)
+
+SELECT
+  *,
+
+  CASE
+    WHEN prior_score_cube_root_author_subreddit_deviation IS NULL THEN NULL
+    WHEN prior_score_cube_root_author_subreddit_deviation <= -0.25
+      THEN 'worse_than_usual'
+    WHEN prior_score_cube_root_author_subreddit_deviation >= 0.25
+      THEN 'better_than_usual'
+    ELSE 'typical_for_author'
+  END AS prior_score_author_subreddit_mean_relative_bin,
+
+  CASE
+    WHEN prior_score_author_subreddit_z IS NULL THEN NULL
+    WHEN prior_score_author_subreddit_z <= -0.5
+      THEN 'worse_than_usual'
+    WHEN prior_score_author_subreddit_z >= 0.5
+      THEN 'better_than_usual'
+    ELSE 'typical_for_author'
+  END AS prior_score_author_subreddit_z_relative_bin,
+
+  n_author_subreddit_prior_comments >= 1
+    AS has_any_author_subreddit_baseline,
+
+  n_author_subreddit_prior_comments >= 5
+    AS has_reliable_author_subreddit_baseline,
+
+  n_author_subreddit_prior_comments >= 5
+    AND author_subreddit_sd_prior_score_cube_root > 0
+    AS has_author_subreddit_z_baseline,
+
+  CAST(seconds_before_entry AS FLOAT64) / 60.0
+    AS prior_lag_minutes,
+
+  CURRENT_TIMESTAMP() AS prior_feedback_built_at_utc
+FROM with_baselines;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_cumulative_def1_prior_feedback_baseline_support_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type
+AS
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+
+  COUNT(*) AS n_multi_rows,
+  COUNT(DISTINCT author) AS n_authors,
+
+  COUNTIF(has_any_author_subreddit_baseline)
+    AS n_rows_with_any_author_subreddit_baseline,
+  COUNT(DISTINCT IF(has_any_author_subreddit_baseline, author, NULL))
+    AS n_authors_with_any_author_subreddit_baseline,
+  SAFE_DIVIDE(
+    COUNTIF(has_any_author_subreddit_baseline),
+    COUNT(*)
+  ) AS share_rows_with_any_author_subreddit_baseline,
+
+  COUNTIF(has_reliable_author_subreddit_baseline)
+    AS n_rows_with_reliable_author_subreddit_baseline,
+  COUNT(DISTINCT IF(has_reliable_author_subreddit_baseline, author, NULL))
+    AS n_authors_with_reliable_author_subreddit_baseline,
+  SAFE_DIVIDE(
+    COUNTIF(has_reliable_author_subreddit_baseline),
+    COUNT(*)
+  ) AS share_rows_with_reliable_author_subreddit_baseline,
+
+  COUNTIF(has_author_subreddit_z_baseline)
+    AS n_rows_with_author_subreddit_z_baseline,
+  SAFE_DIVIDE(
+    COUNTIF(has_author_subreddit_z_baseline),
+    COUNT(*)
+  ) AS share_rows_with_author_subreddit_z_baseline,
+
+  APPROX_QUANTILES(n_author_subreddit_prior_comments, 100)[SAFE_OFFSET(50)]
+    AS median_n_author_subreddit_prior_comments,
+  AVG(n_author_subreddit_prior_comments)
+    AS mean_n_author_subreddit_prior_comments,
+
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_${RUN_ID}`
+GROUP BY 1, 2, 3, 4, 5;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_cumulative_def1_prior_feedback_relative_bins_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, baseline_support
+AS
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  'any_history_raw_deviation' AS baseline_support,
+  prior_score_author_subreddit_mean_relative_bin AS relative_feedback_bin,
+
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  AVG(prior_comment_score_cube_root) AS mean_prior_score_cube_root,
+  AVG(prior_score_cube_root_author_subreddit_deviation)
+    AS mean_prior_score_deviation,
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_${RUN_ID}`
+WHERE has_any_author_subreddit_baseline
+GROUP BY 1, 2, 3, 4, 5, 6, 7
+
+UNION ALL
+
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  'reliable_history_standardized_deviation' AS baseline_support,
+  prior_score_author_subreddit_z_relative_bin AS relative_feedback_bin,
+
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  AVG(prior_comment_score_cube_root) AS mean_prior_score_cube_root,
+  AVG(prior_score_author_subreddit_z) AS mean_prior_score_deviation,
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_${RUN_ID}`
+WHERE has_reliable_author_subreddit_baseline
+GROUP BY 1, 2, 3, 4, 5, 6, 7;

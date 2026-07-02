@@ -1,0 +1,91 @@
+paths:
+  sql_templates: sql_templates
+  rendered_sql_example: sql_rendered/example
+  rendered_sql_local: sql_rendered/local
+  notebooks: notebooks
+  r_scripts: R
+  outputs: outputs
+  logs: logs
+gcp:
+  project_id: YOUR_GCP_PROJECT_ID
+  source_dataset: YOUR_SOURCE_DATASET
+  output_dataset: YOUR_OUTPUT_DATASET
+  political_subreddit_table: YOUR_GCP_PROJECT_ID.YOUR_SOURCE_DATASET.YOUR_POLITICAL_SUBREDDIT_TABLE
+  comments_wildcard: YOUR_GCP_PROJECT_ID.YOUR_RAW_COMMENTS_DATASET.*
+  raw_comments_dataset: YOUR_RAW_COMMENTS_DATASET
+  raw_posts_dataset: YOUR_RAW_POSTS_DATASET
+run:
+  run_id: example_run
+  seed: seed1
+  start_month: '2015_01'
+  end_month: '2021_12'
+context:
+  context_lookup_start_month: '2015_01'
+sampling:
+  n_target_subreddits: 100
+  n_users_per_target: 1000
+  min_political_comments: 10
+  pair_max_gap_days: 30
+  pairs_per_target_context_bin: 50
+windows:
+  bins_minutes:
+  - - 0
+    - 5
+  - - 5
+    - 10
+  - - 10
+    - 15
+  one_hour_seconds: 3600
+filters:
+  exclude_subreddits: []
+  excluded_authors:
+  - '[deleted]'
+  - '[removed]'
+  - AutoModerator
+  - ModerationLog
+  - TweetPoster
+  - autotldr
+  - RemindMeBot
+  - TotesMessenger
+  - election_info_bot
+  - twitterInfo_bot
+  - WikiTextBot
+  - sneakpeekbot
+  - TweetsInCommentsBot
+  - imguralbumbot
+  - HelperBot_
+  - youtubefactsbot
+  - autowikibot
+  - NFLVideoConverterBot
+  - tweettranscriberbot
+  - B0tRank
+  - converter-bot
+  - Mentioned_Videos
+  - NHLConvertrRodriguez
+  - agree-with-you
+  - MLBVideoConverterBot
+  - Reddit-Book-Bot
+  - GoodBot_BadBot
+  - TwitterToStreamable
+  - CommonMisspellingBot
+  - alternate-source-bot
+  - YOUREABOT
+  - OriginalPostSearcher
+  - auto-xkcd37
+  - nice-scores
+  - BooCMB
+  - _youtubot_
+  - Bot_Metric
+  - Grammar-Bot-Elite
+  - amp-is-watching-you
+  - WhyNotCollegeBoard
+  - LawBot2016
+  - xkcd_transcriber
+  - haikubot-1911
+  bot_author_regex: (?i)(AutoMod|Anti-ThisBot-IB|SaveVideo|TotesMessenger|ModTeam|profanitycounter|QualityVote|DankMemesMods|VisualMod|B0tRank|SpambotSwattr|SpambotSwatter|autotldr|Grammar-Bot-Elite)
+  bot_suffix_regex: (?i)(^|[^a-z])bot([^a-z]|$)|bot$
+  removal_body_regex: (?i)(has been removed|post was removed|comment was removed|remove
+    your post|removed by moderators|removed by the moderators|your submission has
+    been removed|your post has been removed|please provide some)
+audit:
+  fail_on_critical_audit_checks: false

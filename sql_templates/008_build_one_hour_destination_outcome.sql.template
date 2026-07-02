@@ -1,0 +1,378 @@
+-- ============================================================
+-- 008_build_one_hour_destination_outcome.sql
+--
+-- Purpose
+--   Build a one-hour, mutually exclusive next-comment destination outcome
+--   for anchors in the cumulative-lookback Definition 1 paired sample.
+--
+-- Primary estimand
+--   Conditional on the author making at least one observed valid Reddit
+--   comment within one hour after the focal anchor, does the first next
+--   comment return to the focal Reddit thread or go somewhere else?
+--
+-- Important
+--   * "Focal conversation" is defined as the same post_fullname as the
+--     focal anchor.
+--   * "Elsewhere" is any different post_fullname, irrespective of subreddit.
+--   * The first subsequent observed comment defines the destination, so focal
+--     and elsewhere are mutually exclusive.
+--   * Rows with no later comment inside the one-hour horizon remain in the
+--     outcome table but are excluded from conditional focal-versus-elsewhere
+--     models through their missing binary outcome.
+--   * The source universe contains all valid comments from union-sampled
+--     authors. An author-level LEAD() sequence therefore identifies each
+--     anchor's next observed comment without an anchor-by-time range join.
+--
+-- Dependencies
+--   001_build_target_sample.sql
+--   007_build_model_features.sql
+--
+-- Inputs
+--   expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}
+--   target_expansion_comments_annotated_${RUN_ID}
+--
+-- Outputs
+--   expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}
+--   expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_audit_${RUN_ID}
+--   expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_integrity_checks_${RUN_ID}
+-- ============================================================
+
+-- ============================================================
+-- 0. Parameters
+-- ============================================================
+
+DECLARE P_ONE_HOUR_SECONDS INT64
+  DEFAULT ${ONE_HOUR_SECONDS};
+
+CREATE SCHEMA IF NOT EXISTS `${PROJECT_ID}.${OUTPUT_DATASET}`
+OPTIONS(location = 'US');
+
+
+-- ============================================================
+-- 1. Build anchor-level first-next-comment destination outcomes
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+CLUSTER BY window_end_minutes, target_subreddit, author, anchor_created_utc
+AS
+WITH selected_cumulative_anchors AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    analysis_sample_type,
+    target_subreddit,
+    target_rank,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    prior_context_type,
+    conversation_type,
+    is_multi_conversation,
+    author,
+    post_fullname AS anchor_post_fullname,
+    post_id AS anchor_post_id,
+    anchor_comment_fullname,
+    anchor_comment_id,
+    anchor_created_utc
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_switching_model_features_v2_legacy_def1_vs_cumulative_${RUN_ID}`
+  WHERE comparison_implementation = 'cumulative_lookback'
+    AND multi_definition = 'def1_cumulative_exclusive_singleton'
+),
+
+-- Build one ordered observed-comment sequence per author. The timestamp-plus-ID
+-- ordering matches the broader pipeline's deterministic tie-breaking rule.
+author_comment_sequence AS (
+  SELECT
+    author,
+    comment_fullname,
+    comment_id,
+    post_fullname,
+    post_id,
+    subreddit,
+    created_utc,
+
+    LEAD(comment_fullname) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_comment_fullname,
+
+    LEAD(comment_id) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_comment_id,
+
+    LEAD(post_fullname) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_post_fullname,
+
+    LEAD(post_id) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_post_id,
+
+    LEAD(subreddit) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_subreddit,
+
+    LEAD(created_utc) OVER (
+      PARTITION BY author
+      ORDER BY created_utc, comment_id
+    ) AS next_created_utc
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+),
+
+joined AS (
+  SELECT
+    a.*,
+    s.next_comment_fullname,
+    s.next_comment_id,
+    s.next_post_fullname,
+    s.next_post_id,
+    s.next_subreddit,
+    s.next_created_utc,
+
+    SAFE_SUBTRACT(s.next_created_utc, a.anchor_created_utc)
+      AS next_comment_delay_seconds,
+
+    s.comment_fullname IS NOT NULL AS anchor_found_in_author_sequence
+  FROM selected_cumulative_anchors AS a
+  LEFT JOIN author_comment_sequence AS s
+    ON a.author = s.author
+   AND a.anchor_comment_fullname = s.comment_fullname
+),
+
+classified AS (
+  SELECT
+    *,
+    CASE
+      WHEN NOT anchor_found_in_author_sequence
+        THEN 'anchor_not_found_in_author_sequence'
+      WHEN next_comment_fullname IS NULL
+        THEN 'no_later_observed_comment'
+      WHEN next_comment_delay_seconds <= 0
+        THEN 'invalid_nonpositive_next_delay'
+      WHEN next_comment_delay_seconds > P_ONE_HOUR_SECONDS
+        THEN 'no_comment_within_one_hour'
+      WHEN next_post_fullname = anchor_post_fullname
+        THEN 'focal_conversation'
+      ELSE 'elsewhere'
+    END AS first_next_comment_destination,
+
+    CASE
+      WHEN anchor_found_in_author_sequence
+       AND next_comment_delay_seconds > 0
+       AND next_comment_delay_seconds <= P_ONE_HOUR_SECONDS
+        THEN TRUE
+      ELSE FALSE
+    END AS commented_anywhere_within_one_hour,
+
+    CASE
+      WHEN anchor_found_in_author_sequence
+       AND next_comment_delay_seconds > 0
+       AND next_comment_delay_seconds <= P_ONE_HOUR_SECONDS
+       AND next_post_fullname = anchor_post_fullname
+        THEN TRUE
+      ELSE FALSE
+    END AS first_next_comment_in_focal_conversation_within_one_hour,
+
+    CASE
+      WHEN anchor_found_in_author_sequence
+       AND next_comment_delay_seconds > 0
+       AND next_comment_delay_seconds <= P_ONE_HOUR_SECONDS
+       AND next_post_fullname != anchor_post_fullname
+        THEN TRUE
+      ELSE FALSE
+    END AS first_next_comment_elsewhere_within_one_hour,
+
+    CASE
+      WHEN anchor_found_in_author_sequence
+       AND next_comment_delay_seconds > 0
+       AND next_comment_delay_seconds <= P_ONE_HOUR_SECONDS
+       AND next_post_fullname = anchor_post_fullname
+        THEN 1
+      WHEN anchor_found_in_author_sequence
+       AND next_comment_delay_seconds > 0
+       AND next_comment_delay_seconds <= P_ONE_HOUR_SECONDS
+       AND next_post_fullname != anchor_post_fullname
+        THEN 0
+      ELSE CAST(NULL AS INT64)
+    END AS focal_vs_elsewhere_first_next_comment_binary
+  FROM joined
+)
+
+SELECT
+  *,
+  'first_observed_next_comment_within_one_hour' AS destination_definition,
+  'same_post_fullname_vs_different_post_fullname' AS focal_vs_elsewhere_rule,
+  CURRENT_TIMESTAMP() AS outcome_built_at_utc
+FROM classified;
+
+
+-- ============================================================
+-- 2. Outcome coverage audit
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_audit_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, conversation_type
+AS
+SELECT
+  window_label,
+  window_start_minutes,
+  window_end_minutes,
+  prior_context_type,
+  conversation_type,
+  first_next_comment_destination,
+
+  COUNT(*) AS n_anchor_rows,
+  COUNT(DISTINCT sampled_pair_id) AS n_sampled_pairs,
+  COUNT(DISTINCT author) AS n_authors,
+
+  COUNTIF(commented_anywhere_within_one_hour)
+    AS n_anywhere_within_one_hour,
+  COUNTIF(first_next_comment_in_focal_conversation_within_one_hour)
+    AS n_first_next_focal,
+  COUNTIF(first_next_comment_elsewhere_within_one_hour)
+    AS n_first_next_elsewhere,
+
+  SAFE_DIVIDE(
+    COUNTIF(first_next_comment_in_focal_conversation_within_one_hour),
+    COUNTIF(commented_anywhere_within_one_hour)
+  ) AS share_first_next_focal_among_active_within_one_hour,
+
+  AVG(IF(
+    commented_anywhere_within_one_hour,
+    next_comment_delay_seconds,
+    NULL
+  )) AS mean_next_comment_delay_seconds_among_active,
+
+  APPROX_QUANTILES(
+    IF(
+      commented_anywhere_within_one_hour,
+      next_comment_delay_seconds,
+      NULL
+    ),
+    100
+  )[SAFE_OFFSET(50)] AS median_next_comment_delay_seconds_among_active,
+
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+GROUP BY 1, 2, 3, 4, 5, 6;
+
+
+-- ============================================================
+-- 3. Integrity checks
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_integrity_checks_${RUN_ID}`
+AS
+WITH checks AS (
+  SELECT
+    'anchor_keys_are_unique' AS check_name,
+    'critical' AS severity,
+    COUNT(*) - COUNT(DISTINCT CONCAT(
+      comparison_implementation, '|',
+      multi_definition, '|',
+      sampled_pair_id, '|',
+      anchor_comment_fullname
+    )) AS n_violations,
+    COUNT(*) AS n_units_checked,
+    'Expected one outcome row per selected cumulative Def. 1 pair-anchor.'
+      AS detail
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'all_anchors_found_in_author_sequence',
+    'critical',
+    COUNTIF(NOT anchor_found_in_author_sequence),
+    COUNT(*),
+    'Every selected anchor should occur in the union-sampled author comment sequence.'
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'active_destination_is_mutually_exclusive',
+    'critical',
+    COUNTIF(
+      commented_anywhere_within_one_hour
+      AND CAST(first_next_comment_in_focal_conversation_within_one_hour AS INT64)
+          + CAST(first_next_comment_elsewhere_within_one_hour AS INT64) != 1
+    ),
+    COUNTIF(commented_anywhere_within_one_hour),
+    'Every active-within-one-hour row must be exactly focal or elsewhere.'
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'conditional_binary_matches_destination',
+    'critical',
+    COUNTIF(
+      (
+        first_next_comment_destination = 'focal_conversation'
+        AND focal_vs_elsewhere_first_next_comment_binary != 1
+      )
+      OR (
+        first_next_comment_destination = 'elsewhere'
+        AND focal_vs_elsewhere_first_next_comment_binary != 0
+      )
+      OR (
+        first_next_comment_destination NOT IN (
+          'focal_conversation',
+          'elsewhere'
+        )
+        AND focal_vs_elsewhere_first_next_comment_binary IS NOT NULL
+      )
+    ),
+    COUNT(*),
+    'Conditional binary is 1 for focal first-next comments, 0 for elsewhere, missing otherwise.'
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'next_comment_delay_positive_when_present',
+    'critical',
+    COUNTIF(
+      next_comment_fullname IS NOT NULL
+      AND next_comment_delay_seconds <= 0
+    ),
+    COUNTIF(next_comment_fullname IS NOT NULL),
+    'The next observed comment must be strictly after the anchor.'
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_${RUN_ID}`
+)
+
+SELECT
+  check_name,
+  severity,
+  n_violations,
+  n_units_checked,
+  detail,
+  n_violations = 0 AS passed,
+  CURRENT_TIMESTAMP() AS checked_at_utc
+FROM checks;
+
+
+-- ============================================================
+-- 4. Quick inspection
+-- ============================================================
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_integrity_checks_${RUN_ID}`
+ORDER BY severity, check_name;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_audit_${RUN_ID}`
+ORDER BY
+  window_end_minutes,
+  prior_context_type,
+  conversation_type,
+  first_next_comment_destination;

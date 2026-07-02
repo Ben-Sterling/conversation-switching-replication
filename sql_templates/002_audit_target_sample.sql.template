@@ -1,0 +1,905 @@
+-- ============================================================
+-- 002_audit_top100_political_target_sampling.sql
+--
+-- Comprehensive post-build audit for the expanded conversation-
+-- switching target-subreddit sampling design.
+--
+-- Run after:
+--   001_build_top100_political_target_sampling_and_comments.sql
+--
+-- ============================================================
+
+-- ============================================================
+-- 0. Parameters
+-- ============================================================
+
+DECLARE P_START_MONTH STRING DEFAULT '${START_MONTH}';
+DECLARE P_END_MONTH STRING DEFAULT '${END_MONTH}';
+
+DECLARE P_START_DATE DATE DEFAULT PARSE_DATE('%Y_%m', P_START_MONTH);
+DECLARE P_END_DATE DATE DEFAULT LAST_DAY(PARSE_DATE('%Y_%m', P_END_MONTH));
+
+DECLARE P_N_TARGET_SUBREDDITS INT64 DEFAULT ${N_TARGET_SUBREDDITS};
+DECLARE P_N_USERS_PER_TARGET INT64 DEFAULT ${N_USERS_PER_TARGET};
+DECLARE P_MIN_POLITICAL_COMMENTS INT64 DEFAULT ${MIN_POLITICAL_COMMENTS};
+DECLARE P_RUN_ID STRING DEFAULT '${RUN_ID}';
+
+-- Leave FALSE for an audit-only run. Set TRUE only after reviewing
+-- the audit once and deciding that critical failures should stop jobs.
+DECLARE P_FAIL_ON_CRITICAL_CHECKS BOOL DEFAULT ${FAIL_ON_CRITICAL_AUDIT_CHECKS};
+
+CREATE SCHEMA IF NOT EXISTS `${PROJECT_ID}.${OUTPUT_DATASET}`
+OPTIONS(location = 'US');
+
+
+-- ============================================================
+-- 1. Table inventory
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_table_inventory_${RUN_ID}`
+AS
+SELECT
+  'target_subreddits' AS table_name,
+  COUNT(*) AS n_rows,
+  CAST(NULL AS INT64) AS n_distinct_authors,
+  COUNT(DISTINCT target_subreddit) AS n_distinct_targets,
+  CAST(NULL AS INT64) AS n_distinct_comments,
+  CAST(NULL AS INT64) AS min_created_utc,
+  CAST(NULL AS INT64) AS max_created_utc,
+  'Selected canonical-political target communities.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  'politically_active_users' AS table_name,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_distinct_authors,
+  CAST(NULL AS INT64) AS n_distinct_targets,
+  CAST(NULL AS INT64) AS n_distinct_comments,
+  MIN(first_political_comment_utc) AS min_created_utc,
+  MAX(last_political_comment_utc) AS max_created_utc,
+  'Users meeting the global political-activity threshold.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.politically_active_users_${RUN_ID}`
+
+UNION ALL
+
+SELECT
+  'target_subreddit_eligible_users' AS table_name,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_distinct_authors,
+  COUNT(DISTINCT target_subreddit) AS n_distinct_targets,
+  CAST(NULL AS INT64) AS n_distinct_comments,
+  MIN(first_political_comment_utc) AS min_created_utc,
+  MAX(last_political_comment_utc) AS max_created_utc,
+  'Target-specific eligible author rows before deterministic sampling.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddit_eligible_users_${RUN_ID}`
+
+UNION ALL
+
+-- this is about a user sampled through one particular target subreddit
+SELECT
+  'sampled_user_provenance' AS table_name,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_distinct_authors,
+  COUNT(DISTINCT target_subreddit) AS n_distinct_targets,
+  CAST(NULL AS INT64) AS n_distinct_comments,
+  MIN(first_political_comment_utc) AS min_created_utc,
+  MAX(last_political_comment_utc) AS max_created_utc,
+  'Target-specific sampled-author provenance rows.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`
+
+UNION ALL
+
+-- this is each unique author sampled through a target subreddit all together, deduplicated
+SELECT
+  'sampled_users_union' AS table_name,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_distinct_authors,
+  CAST(NULL AS INT64) AS n_distinct_targets,
+  CAST(NULL AS INT64) AS n_distinct_comments,
+  CAST(NULL AS INT64) AS min_created_utc,
+  CAST(NULL AS INT64) AS max_created_utc,
+  'Deduplicated union of authors sampled through one or more targets.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}`
+
+UNION ALL
+
+-- this is every comment made during the time period by the union of authors
+SELECT
+  'target_expansion_comments_annotated' AS table_name,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT c.author) AS n_distinct_authors,
+  COUNT(DISTINCT t.target_subreddit) AS n_distinct_targets,
+  COUNT(DISTINCT c.comment_fullname) AS n_distinct_comments,
+  MIN(c.created_utc) AS min_created_utc,
+  MAX(c.created_utc) AS max_created_utc,
+  'All valid comments by the union-sampled author frame.' AS table_description
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+  ON c.subreddit = t.target_subreddit;
+
+
+-- ============================================================
+-- 2. Integrity checks
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_integrity_checks_${RUN_ID}`
+AS
+WITH
+-- how many subreddits are we working with here?
+  target_stats AS (
+    SELECT
+      COUNT(*) AS n_targets,
+      COUNT(DISTINCT target_subreddit) AS n_distinct_targets,
+      COUNT(DISTINCT target_rank) AS n_distinct_ranks,
+      MIN(target_rank) AS min_target_rank,
+      MAX(target_rank) AS max_target_rank,
+      COUNTIF(subreddit_political_status != 'political_canonical') AS n_noncanonical_targets
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}`
+  ),
+
+  duplicate_target_rows AS (
+    SELECT COUNT(*) AS n_duplicate_targets
+    FROM (
+      SELECT target_subreddit
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}`
+      GROUP BY target_subreddit
+      HAVING COUNT(*) > 1
+    )
+  ),
+
+  sample_per_target AS (
+    SELECT
+      t.target_subreddit,
+      COUNT(p.author) AS n_sampled_users
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+    LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}` AS p
+      USING (target_subreddit)
+    GROUP BY t.target_subreddit
+  ),
+
+  sampled_author_threshold AS (
+    SELECT
+      COUNTIF(n_political_comments < P_MIN_POLITICAL_COMMENTS)
+        AS n_below_political_threshold,
+      COUNT(*) AS n_sampled_rows
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`
+  ),
+
+  duplicate_provenance_rows AS (
+    SELECT COUNT(*) AS n_duplicate_target_author_rows
+    FROM (
+      SELECT target_subreddit, author
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`
+      GROUP BY target_subreddit, author
+      HAVING COUNT(*) > 1
+    )
+  ),
+
+  provenance_not_eligible AS (
+    SELECT COUNT(*) AS n_rows_not_found_in_eligible_frame
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}` AS p
+    LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddit_eligible_users_${RUN_ID}` AS e
+      ON p.target_subreddit = e.target_subreddit
+     AND p.author = e.author
+    WHERE e.author IS NULL
+  ),
+
+  union_stats AS (
+    SELECT
+      (SELECT COUNT(*)
+       FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}`)
+        AS n_union_rows,
+      (SELECT COUNT(DISTINCT author)
+       FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`)
+        AS n_distinct_provenance_authors
+  ),
+
+  final_comment_stats AS (
+    SELECT
+      COUNT(*) AS n_final_comments,
+      COUNT(DISTINCT author) AS n_final_authors,
+      COUNTIF(
+        author IS NULL
+        OR subreddit IS NULL
+        OR comment_id IS NULL
+        OR comment_fullname IS NULL
+        OR created_utc IS NULL
+        OR created_ts IS NULL
+      ) AS n_rows_missing_critical_fields,
+      COUNTIF(
+        DATE(created_ts) < P_START_DATE
+        OR DATE(created_ts) > P_END_DATE
+      ) AS n_rows_outside_configured_period
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+  ),
+
+  duplicate_final_comments AS (
+    SELECT COALESCE(SUM(n_rows - 1), 0) AS n_excess_duplicate_comment_rows
+    FROM (
+      SELECT comment_fullname, COUNT(*) AS n_rows
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+      GROUP BY comment_fullname
+      HAVING COUNT(*) > 1
+    )
+  ),
+
+  final_authors_not_in_union AS (
+    SELECT COUNT(DISTINCT c.author) AS n_leaked_authors
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}` AS u
+      USING (author)
+    WHERE u.author IS NULL
+  ),
+
+  union_authors_without_final_comments AS (
+    SELECT COUNT(*) AS n_union_authors_without_comments
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}` AS u
+    LEFT JOIN (
+      SELECT DISTINCT author
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+    ) AS c
+      USING (author)
+    WHERE c.author IS NULL
+  ),
+
+  frame_target_coverage AS (
+    SELECT
+      p.target_subreddit,
+      COUNT(DISTINCT p.author) AS n_expected_frame_authors,
+      COUNT(DISTINCT IF(c.comment_fullname IS NOT NULL, p.author, NULL))
+        AS n_observed_frame_authors
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}` AS p
+    LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+      ON p.author = c.author
+     AND p.target_subreddit = c.subreddit
+    GROUP BY p.target_subreddit
+  ),
+
+  selected_targets_without_union_comments AS (
+    SELECT COUNT(*) AS n_targets_without_union_comments
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+    LEFT JOIN (
+      SELECT DISTINCT subreddit
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+    ) AS c
+      ON t.target_subreddit = c.subreddit
+    WHERE c.subreddit IS NULL
+  ),
+
+  target_status_mismatch_in_final_universe AS (
+    SELECT COUNT(*) AS n_mismatched_target_comment_rows
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+      ON c.subreddit = t.target_subreddit
+    WHERE c.subreddit_political_status != 'political_canonical'
+  )
+
+SELECT
+  'target_selection' AS check_group,
+  'target_count_equals_requested' AS check_name,
+  'critical' AS severity,
+  ABS(s.n_targets - P_N_TARGET_SUBREDDITS) AS n_violations,
+  P_N_TARGET_SUBREDDITS AS n_units_checked,
+  s.n_targets = P_N_TARGET_SUBREDDITS AS passed,
+  FORMAT('Found %d target subreddits; requested %d.', s.n_targets, P_N_TARGET_SUBREDDITS)
+    AS detail
+FROM target_stats AS s
+
+UNION ALL
+
+SELECT
+  'target_selection',
+  'targets_are_unique',
+  'critical',
+  d.n_duplicate_targets,
+  s.n_targets,
+  d.n_duplicate_targets = 0,
+  FORMAT('%d duplicated target-subreddit identifiers.', d.n_duplicate_targets)
+FROM duplicate_target_rows AS d
+CROSS JOIN target_stats AS s
+
+UNION ALL
+
+SELECT
+  'target_selection',
+  'target_ranks_are_contiguous',
+  'critical',
+  ABS(s.n_targets - s.n_distinct_ranks)
+    + IF(s.min_target_rank = 1, 0, 1)
+    + IF(s.max_target_rank = P_N_TARGET_SUBREDDITS, 0, 1),
+  s.n_targets,
+  s.n_targets = P_N_TARGET_SUBREDDITS
+    AND s.n_distinct_ranks = s.n_targets
+    AND s.min_target_rank = 1
+    AND s.max_target_rank = P_N_TARGET_SUBREDDITS,
+  FORMAT(
+    'n_targets=%d; distinct ranks=%d; min rank=%d; max rank=%d.',
+    s.n_targets,
+    s.n_distinct_ranks,
+    s.min_target_rank,
+    s.max_target_rank
+  )
+FROM target_stats AS s
+
+UNION ALL
+
+SELECT
+  'target_selection',
+  'all_targets_are_canonical_political',
+  'critical',
+  s.n_noncanonical_targets,
+  s.n_targets,
+  s.n_noncanonical_targets = 0,
+  FORMAT('%d selected targets were not labeled political_canonical.', s.n_noncanonical_targets)
+FROM target_stats AS s
+
+UNION ALL
+
+SELECT
+  'sampling_frame',
+  'no_target_exceeds_requested_sample_cap',
+  'critical',
+  COUNTIF(n_sampled_users > P_N_USERS_PER_TARGET),
+  COUNT(*),
+  COUNTIF(n_sampled_users > P_N_USERS_PER_TARGET) = 0,
+  FORMAT('Requested cap is %d users per target.', P_N_USERS_PER_TARGET)
+FROM sample_per_target
+
+UNION ALL
+
+SELECT
+  'sampling_frame',
+  'targets_reaching_requested_sample_size',
+  'warning',
+  COUNTIF(n_sampled_users < P_N_USERS_PER_TARGET),
+  COUNT(*),
+  COUNTIF(n_sampled_users < P_N_USERS_PER_TARGET) = 0,
+  FORMAT('Targets below %d users are retained but should be reviewed.', P_N_USERS_PER_TARGET)
+FROM sample_per_target
+
+UNION ALL
+
+SELECT
+  'sampling_frame',
+  'sampled_rows_meet_political_activity_threshold',
+  'critical',
+  a.n_below_political_threshold,
+  a.n_sampled_rows,
+  a.n_below_political_threshold = 0,
+  FORMAT('Threshold is %d canonical-political comments.', P_MIN_POLITICAL_COMMENTS)
+FROM sampled_author_threshold AS a
+
+UNION ALL
+
+SELECT
+  'sampling_frame',
+  'provenance_target_author_rows_are_unique',
+  'critical',
+  d.n_duplicate_target_author_rows,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`),
+  d.n_duplicate_target_author_rows = 0,
+  FORMAT('%d duplicate target_subreddit x author provenance rows.', d.n_duplicate_target_author_rows)
+FROM duplicate_provenance_rows AS d
+
+UNION ALL
+
+SELECT
+  'sampling_frame',
+  'all_provenance_rows_exist_in_eligible_frame',
+  'critical',
+  p.n_rows_not_found_in_eligible_frame,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`),
+  p.n_rows_not_found_in_eligible_frame = 0,
+  FORMAT('%d provenance rows did not match the target-specific eligible table.', p.n_rows_not_found_in_eligible_frame)
+FROM provenance_not_eligible AS p
+
+UNION ALL
+
+SELECT
+  'union_frame',
+  'union_author_count_matches_provenance_distinct_authors',
+  'critical',
+  ABS(u.n_union_rows - u.n_distinct_provenance_authors),
+  u.n_distinct_provenance_authors,
+  u.n_union_rows = u.n_distinct_provenance_authors,
+  FORMAT('Union rows=%d; distinct provenance authors=%d.', u.n_union_rows, u.n_distinct_provenance_authors)
+FROM union_stats AS u
+
+UNION ALL
+
+SELECT
+  'final_comment_universe',
+  'final_comments_have_no_leaked_authors',
+  'critical',
+  f.n_leaked_authors,
+  (SELECT COUNT(DISTINCT author) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`),
+  f.n_leaked_authors = 0,
+  FORMAT('%d final-comment authors were absent from sampled_users_union.', f.n_leaked_authors)
+FROM final_authors_not_in_union AS f
+
+UNION ALL
+
+SELECT
+  'final_comment_universe',
+  'every_union_author_has_at_least_one_final_comment',
+  'critical',
+  u.n_union_authors_without_comments,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}`),
+  u.n_union_authors_without_comments = 0,
+  FORMAT('%d union authors had no rows in the final comment table.', u.n_union_authors_without_comments)
+FROM union_authors_without_final_comments AS u
+
+UNION ALL
+
+SELECT
+  'final_comment_universe',
+  'final_comment_rows_have_required_fields',
+  'critical',
+  f.n_rows_missing_critical_fields,
+  f.n_final_comments,
+  f.n_rows_missing_critical_fields = 0,
+  FORMAT('%d final comment rows were missing a critical field.', f.n_rows_missing_critical_fields)
+FROM final_comment_stats AS f
+
+UNION ALL
+
+SELECT
+  'final_comment_universe',
+  'final_comment_rows_fall_in_configured_period',
+  'critical',
+  f.n_rows_outside_configured_period,
+  f.n_final_comments,
+  f.n_rows_outside_configured_period = 0,
+  FORMAT('Configured period is %s through %s.', CAST(P_START_DATE AS STRING), CAST(P_END_DATE AS STRING))
+FROM final_comment_stats AS f
+
+UNION ALL
+
+SELECT
+  'final_comment_universe',
+  'final_comment_fullnames_are_unique',
+  'critical',
+  d.n_excess_duplicate_comment_rows,
+  f.n_final_comments,
+  d.n_excess_duplicate_comment_rows = 0,
+  FORMAT('%d excess duplicate comment-fullname rows.', d.n_excess_duplicate_comment_rows)
+FROM duplicate_final_comments AS d
+CROSS JOIN final_comment_stats AS f
+
+UNION ALL
+
+SELECT
+  'target_coverage',
+  'all_frame_sampled_authors_have_target_comments_in_final_universe',
+  'critical',
+  COALESCE(SUM(n_expected_frame_authors - n_observed_frame_authors), 0),
+  COALESCE(SUM(n_expected_frame_authors), 0),
+  COALESCE(SUM(n_expected_frame_authors - n_observed_frame_authors), 0) = 0,
+  'Every target-frame sampled author should be recoverable in their sampled target subreddit.'
+FROM frame_target_coverage
+
+UNION ALL
+
+SELECT
+  'target_coverage',
+  'every_selected_target_has_union_sampled_comments',
+  'critical',
+  z.n_targets_without_union_comments,
+  P_N_TARGET_SUBREDDITS,
+  z.n_targets_without_union_comments = 0,
+  FORMAT('%d selected targets had no comments in the final union-sampled universe.', z.n_targets_without_union_comments)
+FROM selected_targets_without_union_comments AS z
+
+UNION ALL
+
+SELECT
+  'target_coverage',
+  'target_comments_remain_labeled_canonical_political',
+  'critical',
+  m.n_mismatched_target_comment_rows,
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+   JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+     ON c.subreddit = t.target_subreddit),
+  m.n_mismatched_target_comment_rows = 0,
+  FORMAT('%d comments in selected targets lacked the canonical-political label.', m.n_mismatched_target_comment_rows)
+FROM target_status_mismatch_in_final_universe AS m;
+
+
+-- ============================================================
+-- 3. Expanded target-level sampling and anchor-pool profile
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_target_profile_${RUN_ID}`
+AS
+WITH
+  eligible AS (
+    SELECT
+      target_subreddit,
+      COUNT(*) AS n_eligible_users
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddit_eligible_users_${RUN_ID}`
+    GROUP BY target_subreddit
+  ),
+
+  sampled AS (
+    SELECT
+      target_subreddit,
+      COUNT(*) AS n_frame_sampled_users,
+      MIN(n_comments_in_target) AS min_target_comments_frame_user,
+      APPROX_QUANTILES(n_comments_in_target, 100)[OFFSET(25)] AS p25_target_comments_frame_user,
+      APPROX_QUANTILES(n_comments_in_target, 100)[OFFSET(50)] AS median_target_comments_frame_user,
+      APPROX_QUANTILES(n_comments_in_target, 100)[OFFSET(75)] AS p75_target_comments_frame_user,
+      AVG(n_comments_in_target) AS mean_target_comments_frame_user,
+      MIN(n_political_comments) AS min_political_comments_frame_user,
+      APPROX_QUANTILES(n_political_comments, 100)[OFFSET(50)] AS median_political_comments_frame_user,
+      AVG(n_political_comments) AS mean_political_comments_frame_user
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`
+    GROUP BY target_subreddit
+  ),
+
+  union_pool AS (
+    SELECT
+      c.subreddit AS target_subreddit,
+      COUNT(*) AS n_union_sampled_comments_in_target,
+      COUNT(DISTINCT c.author) AS n_union_sampled_authors_with_target_comments,
+      COUNT(DISTINCT c.post_fullname) AS n_union_target_threads,
+      COUNT(DISTINCT IF(c.author_sampled_via_comment_subreddit, c.author, NULL))
+        AS n_frame_sampled_authors_with_target_comments,
+      COUNTIF(c.author_sampled_via_comment_subreddit)
+        AS n_frame_sampled_comments_in_target,
+      MIN(c.created_ts) AS first_union_comment_ts,
+      MAX(c.created_ts) AS last_union_comment_ts,
+      COUNT(DISTINCT EXTRACT(YEAR FROM c.created_ts)) AS n_years_observed
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+      ON c.subreddit = t.target_subreddit
+    GROUP BY c.subreddit
+  )
+
+SELECT
+  t.target_rank,
+  t.target_subreddit,
+  t.n_valid_comments,
+  t.n_distinct_authors,
+  t.political_comments_percent,
+  t.ci_95,
+
+  COALESCE(e.n_eligible_users, 0) AS n_eligible_users,
+  COALESCE(s.n_frame_sampled_users, 0) AS n_frame_sampled_users,
+  P_N_USERS_PER_TARGET AS requested_users_per_target,
+  COALESCE(s.n_frame_sampled_users, 0) = P_N_USERS_PER_TARGET
+    AS reached_requested_sample_size,
+  SAFE_DIVIDE(COALESCE(s.n_frame_sampled_users, 0), P_N_USERS_PER_TARGET)
+    AS share_requested_sample_size_obtained,
+
+  COALESCE(u.n_union_sampled_authors_with_target_comments, 0)
+    AS n_union_sampled_authors_with_target_comments,
+  COALESCE(u.n_union_sampled_comments_in_target, 0)
+    AS n_union_sampled_comments_in_target,
+  COALESCE(u.n_union_target_threads, 0) AS n_union_target_threads,
+  COALESCE(u.n_frame_sampled_authors_with_target_comments, 0)
+    AS n_frame_sampled_authors_with_target_comments,
+  COALESCE(u.n_frame_sampled_comments_in_target, 0)
+    AS n_frame_sampled_comments_in_target,
+
+  SAFE_DIVIDE(
+    COALESCE(u.n_union_sampled_authors_with_target_comments, 0),
+    NULLIF(COALESCE(s.n_frame_sampled_users, 0), 0)
+  ) AS union_author_pool_multiplier_vs_frame,
+
+  SAFE_DIVIDE(
+    COALESCE(u.n_union_sampled_authors_with_target_comments, 0),
+    NULLIF(t.n_distinct_authors, 0)
+  ) AS share_of_all_valid_target_authors_in_union,
+
+  SAFE_DIVIDE(
+    COALESCE(u.n_union_sampled_comments_in_target, 0),
+    NULLIF(COALESCE(u.n_union_sampled_authors_with_target_comments, 0), 0)
+  ) AS mean_union_comments_per_union_author,
+
+  s.min_target_comments_frame_user,
+  s.p25_target_comments_frame_user,
+  s.median_target_comments_frame_user,
+  s.p75_target_comments_frame_user,
+  s.mean_target_comments_frame_user,
+  s.min_political_comments_frame_user,
+  s.median_political_comments_frame_user,
+  s.mean_political_comments_frame_user,
+
+  u.first_union_comment_ts,
+  u.last_union_comment_ts,
+  u.n_years_observed
+
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+LEFT JOIN eligible AS e
+  USING (target_subreddit)
+LEFT JOIN sampled AS s
+  USING (target_subreddit)
+LEFT JOIN union_pool AS u
+  USING (target_subreddit)
+ORDER BY t.target_rank;
+
+
+-- ============================================================
+-- 4. Target-year coverage table
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_target_year_coverage_${RUN_ID}`
+AS
+WITH
+  years AS (
+    SELECT year
+    FROM UNNEST(
+      GENERATE_ARRAY(
+        EXTRACT(YEAR FROM P_START_DATE),
+        EXTRACT(YEAR FROM P_END_DATE)
+      )
+    ) AS year
+  ),
+
+  observed AS (
+    SELECT
+      c.subreddit AS target_subreddit,
+      EXTRACT(YEAR FROM c.created_ts) AS year,
+      COUNT(*) AS n_union_comments,
+      COUNT(DISTINCT c.author) AS n_union_authors,
+      COUNT(DISTINCT c.post_fullname) AS n_target_threads,
+      COUNT(DISTINCT IF(c.author_sampled_via_comment_subreddit, c.author, NULL))
+        AS n_frame_sampled_authors,
+      COUNTIF(c.author_sampled_via_comment_subreddit) AS n_frame_sampled_comments
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+      ON c.subreddit = t.target_subreddit
+    GROUP BY c.subreddit, year
+  )
+
+SELECT
+  t.target_rank,
+  t.target_subreddit,
+  y.year,
+  COALESCE(o.n_union_comments, 0) AS n_union_comments,
+  COALESCE(o.n_union_authors, 0) AS n_union_authors,
+  COALESCE(o.n_target_threads, 0) AS n_target_threads,
+  COALESCE(o.n_frame_sampled_authors, 0) AS n_frame_sampled_authors,
+  COALESCE(o.n_frame_sampled_comments, 0) AS n_frame_sampled_comments,
+  COALESCE(o.n_union_comments, 0) > 0 AS has_union_comments
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+CROSS JOIN years AS y
+LEFT JOIN observed AS o
+  ON t.target_subreddit = o.target_subreddit
+ AND y.year = o.year
+ORDER BY t.target_rank, y.year;
+
+
+-- ============================================================
+-- 5. Year-level summary of the final comment universe
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_year_summary_${RUN_ID}`
+AS
+SELECT
+  EXTRACT(YEAR FROM created_ts) AS year,
+  COUNT(*) AS n_comments,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT subreddit) AS n_subreddits,
+  COUNTIF(subreddit_political_status = 'political_canonical')
+    AS n_political_comments,
+  COUNTIF(subreddit_political_status = 'nonpolitical_measured')
+    AS n_nonpolitical_comments,
+  COUNTIF(subreddit_political_status = 'unknown_unmeasured')
+    AS n_unknown_comments,
+  COUNTIF(author_sampled_via_comment_subreddit)
+    AS n_comments_in_sampled_via_target_subreddit,
+  COUNT(DISTINCT IF(author_sampled_via_comment_subreddit, author, NULL))
+    AS n_authors_with_comments_in_sampled_via_target_subreddit
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+GROUP BY year
+ORDER BY year;
+
+
+-- ============================================================
+-- 6. Status and structural composition of the final universe
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_comment_status_summary_${RUN_ID}`
+AS
+SELECT
+  subreddit_political_status,
+  comment_level,
+  COUNT(*) AS n_comments,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT subreddit) AS n_subreddits,
+  COUNT(DISTINCT post_fullname) AS n_threads,
+  SAFE_DIVIDE(COUNT(*), SUM(COUNT(*)) OVER ()) AS share_comments
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`
+GROUP BY subreddit_political_status, comment_level
+ORDER BY subreddit_political_status, comment_level;
+
+
+-- ============================================================
+-- 7. Pairwise overlap between target-specific sample frames
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_pairwise_frame_overlap_${RUN_ID}`
+AS
+WITH
+  target_counts AS (
+    SELECT
+      target_subreddit,
+      COUNT(*) AS n_frame_sampled_users
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`
+    GROUP BY target_subreddit
+  ),
+
+  target_pairs AS (
+    SELECT
+      t1.target_rank AS target_rank_a,
+      t1.target_subreddit AS target_subreddit_a,
+      t2.target_rank AS target_rank_b,
+      t2.target_subreddit AS target_subreddit_b
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t1
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t2
+      ON t1.target_rank < t2.target_rank
+  ),
+
+  shared AS (
+    SELECT
+      t1.target_subreddit AS target_subreddit_a,
+      t2.target_subreddit AS target_subreddit_b,
+      COUNT(DISTINCT p1.author) AS n_shared_frame_users
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}` AS p1
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}` AS p2
+      ON p1.author = p2.author
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t1
+      ON p1.target_subreddit = t1.target_subreddit
+    JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t2
+      ON p2.target_subreddit = t2.target_subreddit
+    WHERE t1.target_rank < t2.target_rank
+    GROUP BY t1.target_subreddit, t2.target_subreddit
+  )
+
+SELECT
+  p.target_rank_a,
+  p.target_subreddit_a,
+  p.target_rank_b,
+  p.target_subreddit_b,
+  a.n_frame_sampled_users AS n_frame_users_a,
+  b.n_frame_sampled_users AS n_frame_users_b,
+  COALESCE(s.n_shared_frame_users, 0) AS n_shared_frame_users,
+  SAFE_DIVIDE(
+    COALESCE(s.n_shared_frame_users, 0),
+    LEAST(a.n_frame_sampled_users, b.n_frame_sampled_users)
+  ) AS share_of_smaller_frame_shared,
+  SAFE_DIVIDE(
+    COALESCE(s.n_shared_frame_users, 0),
+    a.n_frame_sampled_users + b.n_frame_sampled_users
+      - COALESCE(s.n_shared_frame_users, 0)
+  ) AS jaccard_overlap
+FROM target_pairs AS p
+LEFT JOIN target_counts AS a
+  ON p.target_subreddit_a = a.target_subreddit
+LEFT JOIN target_counts AS b
+  ON p.target_subreddit_b = b.target_subreddit
+LEFT JOIN shared AS s
+  ON p.target_subreddit_a = s.target_subreddit_a
+ AND p.target_subreddit_b = s.target_subreddit_b
+ORDER BY n_shared_frame_users DESC, p.target_rank_a, p.target_rank_b;
+
+
+-- ============================================================
+-- 8. Per-author union-frame profile
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_sampled_author_profile_${RUN_ID}`
+AS
+WITH comment_profile AS (
+  SELECT
+    c.author,
+    COUNT(*) AS n_all_final_comments,
+    COUNTIF(c.subreddit_political_status = 'political_canonical')
+      AS n_final_political_comments,
+    COUNTIF(c.subreddit_political_status = 'nonpolitical_measured')
+      AS n_final_nonpolitical_comments,
+    COUNTIF(c.subreddit_political_status = 'unknown_unmeasured')
+      AS n_final_unknown_comments,
+    COUNT(DISTINCT c.subreddit) AS n_final_subreddits,
+    COUNT(DISTINCT IF(t.target_subreddit IS NOT NULL, c.subreddit, NULL))
+      AS n_selected_target_subreddits_commented_in,
+    COUNT(DISTINCT IF(t.target_subreddit IS NOT NULL, c.post_fullname, NULL))
+      AS n_selected_target_threads,
+    COUNTIF(t.target_subreddit IS NOT NULL) AS n_comments_in_selected_targets,
+    MIN(c.created_ts) AS first_final_comment_ts,
+    MAX(c.created_ts) AS last_final_comment_ts
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+  LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}` AS t
+    ON c.subreddit = t.target_subreddit
+  GROUP BY c.author
+)
+
+SELECT
+  u.author,
+  u.n_sampled_target_subreddits,
+  u.sampled_target_subreddits,
+  u.best_target_rank,
+  COALESCE(c.n_all_final_comments, 0) AS n_all_final_comments,
+  COALESCE(c.n_final_political_comments, 0) AS n_final_political_comments,
+  COALESCE(c.n_final_nonpolitical_comments, 0) AS n_final_nonpolitical_comments,
+  COALESCE(c.n_final_unknown_comments, 0) AS n_final_unknown_comments,
+  COALESCE(c.n_final_subreddits, 0) AS n_final_subreddits,
+  COALESCE(c.n_selected_target_subreddits_commented_in, 0)
+    AS n_selected_target_subreddits_commented_in,
+  COALESCE(c.n_selected_target_threads, 0) AS n_selected_target_threads,
+  COALESCE(c.n_comments_in_selected_targets, 0) AS n_comments_in_selected_targets,
+  c.first_final_comment_ts,
+  c.last_final_comment_ts
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}` AS u
+LEFT JOIN comment_profile AS c
+  USING (author);
+
+
+-- ============================================================
+-- 9. Compact audit run summary
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_postbuild_summary_${RUN_ID}`
+AS
+SELECT
+  P_RUN_ID AS run_id,
+  P_START_MONTH AS start_month,
+  P_END_MONTH AS end_month,
+  P_N_TARGET_SUBREDDITS AS requested_n_target_subreddits,
+  P_N_USERS_PER_TARGET AS requested_users_per_target,
+  P_MIN_POLITICAL_COMMENTS AS min_political_comments,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddits_${RUN_ID}`)
+    AS n_selected_target_subreddits,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_subreddit_eligible_users_${RUN_ID}`)
+    AS n_target_author_eligible_rows,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_user_provenance_${RUN_ID}`)
+    AS n_target_author_sampling_rows,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.sampled_users_union_${RUN_ID}`)
+    AS n_unique_union_sampled_users,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}`)
+    AS n_annotated_comments_from_union_sample,
+
+  (SELECT COUNTIF(severity = 'critical' AND NOT passed)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_integrity_checks_${RUN_ID}`)
+    AS n_failed_critical_integrity_checks,
+
+  (SELECT COUNTIF(severity = 'warning' AND NOT passed)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_integrity_checks_${RUN_ID}`)
+    AS n_failed_warning_integrity_checks,
+
+  CURRENT_TIMESTAMP() AS created_at;
+
+
+-- ============================================================
+-- 10. Optional hard stop after audit creation
+-- ============================================================
+
+IF P_FAIL_ON_CRITICAL_CHECKS THEN
+  ASSERT (
+    SELECT COUNTIF(severity = 'critical' AND NOT passed) = 0
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.audit_expanded_integrity_checks_${RUN_ID}`
+  ) AS 'One or more critical post-build audit checks failed. Inspect audit_expanded_integrity_checks before proceeding.';
+END IF;

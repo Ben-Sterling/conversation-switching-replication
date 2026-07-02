@@ -1,0 +1,758 @@
+-- ============================================================
+-- 003d_build_expanded_cumulative_def1_candidates.sql
+--
+-- Parallel cumulative-lookback revision of the expanded candidate design.
+--
+-- Depends on:
+--   003a_build_expanded_binned_candidates.sql
+--
+-- This script does not alter any legacy candidate table. It creates
+-- additional cumulative-lookback summaries and parallel candidate tables
+-- for the Def 1 and single-conversation comparison.
+--
+-- Rule for bin a-b minutes:
+--   * cumulative Def 1: exactly one prior comment in (0, b] minutes,
+--     that sole comment lies in (a, b], and it is an analytic context.
+--   * cumulative single: no prior comments in (0, b] minutes.
+--
+-- Same-thread comments remain excluded, exactly as in 003a.
+-- ============================================================
+
+DECLARE P_RUN_ID STRING DEFAULT '${RUN_ID}';
+
+CREATE SCHEMA IF NOT EXISTS `${PROJECT_ID}.${OUTPUT_DATASET}`
+OPTIONS(location = 'US');
+
+
+-- ============================================================
+-- 1. Cumulative prior-history summary
+--
+-- Unlike the original entry-window summary, each row counts all prior
+-- comments in the cumulative interval (0, declared_bin_end].
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_cumulative_lookback_summary_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, author
+AS
+WITH cumulative_counts AS (
+  SELECT
+    e.target_subreddit,
+    e.target_rank,
+    e.window_start_minutes,
+    e.window_end_minutes,
+    e.window_label,
+    e.author,
+    e.post_fullname AS entry_post_fullname,
+    e.comment_fullname AS entry_comment_fullname,
+    e.created_utc AS entry_created_utc,
+    e.comment_level AS entry_comment_level,
+
+    0 AS cumulative_lookback_start_minutes,
+    e.window_end_minutes AS cumulative_lookback_end_minutes,
+    e.window_end_seconds AS cumulative_lookback_end_seconds,
+
+    COUNT(p.comment_fullname) AS n_prior_comments_in_cumulative_lookback,
+
+    COUNTIF(p.subreddit = e.target_subreddit)
+      AS n_prior_same_target_different_thread_in_cumulative_lookback,
+    COUNTIF(
+      p.subreddit != e.target_subreddit
+      AND p.subreddit_political_status = 'political_canonical'
+    ) AS n_prior_different_political_in_cumulative_lookback,
+    COUNTIF(p.subreddit_political_status = 'nonpolitical_measured')
+      AS n_prior_nonpolitical_in_cumulative_lookback,
+    COUNTIF(
+      p.comment_fullname IS NOT NULL
+      AND NOT (
+        p.subreddit = e.target_subreddit
+        OR (
+          p.subreddit != e.target_subreddit
+          AND p.subreddit_political_status = 'political_canonical'
+        )
+        OR p.subreddit_political_status = 'nonpolitical_measured'
+      )
+    ) AS n_prior_other_unmeasured_in_cumulative_lookback,
+
+    COUNTIF(
+      p.subreddit = e.target_subreddit
+      OR (
+        p.subreddit != e.target_subreddit
+        AND p.subreddit_political_status = 'political_canonical'
+      )
+      OR p.subreddit_political_status = 'nonpolitical_measured'
+    ) AS n_prior_analytic_category_in_cumulative_lookback,
+
+    COUNT(DISTINCT p.subreddit)
+      AS n_distinct_prior_subreddits_in_cumulative_lookback,
+    COUNT(DISTINCT p.post_fullname)
+      AS n_distinct_prior_threads_in_cumulative_lookback,
+
+    MIN(e.created_utc - p.created_utc)
+      AS min_seconds_before_entry_in_cumulative_lookback,
+    MAX(e.created_utc - p.created_utc)
+      AS max_seconds_before_entry_in_cumulative_lookback,
+    AVG(e.created_utc - p.created_utc)
+      AS mean_seconds_before_entry_in_cumulative_lookback
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_target_thread_entries_binned_${RUN_ID}` AS e
+  LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS p
+    ON p.author = e.author
+   AND p.created_utc >= e.created_utc - e.window_end_seconds
+   AND p.created_utc < e.created_utc
+   AND p.post_fullname != e.post_fullname
+  GROUP BY
+    e.target_subreddit,
+    e.target_rank,
+    e.window_start_minutes,
+    e.window_end_minutes,
+    e.window_label,
+    e.author,
+    e.post_fullname,
+    e.comment_fullname,
+    e.created_utc,
+    e.comment_level,
+    e.window_end_seconds
+),
+legacy_bin_summary AS (
+  SELECT
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    author,
+    entry_comment_fullname,
+    n_prior_comments_in_window,
+    n_prior_same_target_different_thread,
+    n_prior_different_political,
+    n_prior_nonpolitical,
+    n_prior_other_unmeasured,
+    n_prior_analytic_category,
+    n_prior_non_analytic_category,
+    n_prior_same_level_as_entry,
+    n_distinct_prior_subreddits,
+    n_distinct_prior_threads,
+    min_seconds_before_entry,
+    max_seconds_before_entry,
+    mean_seconds_before_entry,
+    is_single_conversation_candidate,
+    prior_window_is_singleton,
+    has_any_analytic_category_prior,
+    has_prior_same_target_different_thread,
+    has_prior_different_political,
+    has_prior_nonpolitical
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_window_summary_${RUN_ID}`
+)
+SELECT
+  c.*,
+
+  -- Legacy, bin-local quantities retained for direct transition auditing.
+  l.n_prior_comments_in_window AS n_prior_comments_in_declared_bin,
+  l.n_prior_same_target_different_thread
+    AS n_prior_same_target_different_thread_in_declared_bin,
+  l.n_prior_different_political
+    AS n_prior_different_political_in_declared_bin,
+  l.n_prior_nonpolitical AS n_prior_nonpolitical_in_declared_bin,
+  l.n_prior_other_unmeasured AS n_prior_other_unmeasured_in_declared_bin,
+  l.n_prior_analytic_category AS n_prior_analytic_category_in_declared_bin,
+  l.n_prior_non_analytic_category
+    AS n_prior_non_analytic_category_in_declared_bin,
+  l.n_prior_same_level_as_entry AS n_prior_same_level_as_entry_in_declared_bin,
+  l.n_distinct_prior_subreddits AS n_distinct_prior_subreddits_in_declared_bin,
+  l.n_distinct_prior_threads AS n_distinct_prior_threads_in_declared_bin,
+  l.min_seconds_before_entry AS min_seconds_before_entry_in_declared_bin,
+  l.max_seconds_before_entry AS max_seconds_before_entry_in_declared_bin,
+  l.mean_seconds_before_entry AS mean_seconds_before_entry_in_declared_bin,
+
+  l.is_single_conversation_candidate AS is_legacy_single_conversation_candidate,
+  l.prior_window_is_singleton AS legacy_prior_window_is_singleton,
+  l.has_any_analytic_category_prior AS legacy_has_any_analytic_category_prior,
+  l.has_prior_same_target_different_thread,
+  l.has_prior_different_political,
+  l.has_prior_nonpolitical,
+
+  c.n_prior_comments_in_cumulative_lookback
+    - l.n_prior_comments_in_window
+    AS n_more_recent_prior_comments_outside_declared_bin,
+
+  c.n_prior_comments_in_cumulative_lookback = 0
+    AS is_cumulative_single_conversation_candidate,
+
+  c.n_prior_comments_in_cumulative_lookback = 1
+    AND l.n_prior_comments_in_window = 1
+    AND l.n_prior_analytic_category = 1
+    AS is_cumulative_def1_candidate,
+
+  c.n_prior_comments_in_cumulative_lookback = 1
+    AS cumulative_lookback_is_singleton,
+
+  c.n_prior_comments_in_cumulative_lookback
+      - l.n_prior_comments_in_window > 0
+    AS has_more_recent_prior_comments_outside_declared_bin
+FROM cumulative_counts AS c
+JOIN legacy_bin_summary AS l
+  ON c.target_subreddit = l.target_subreddit
+ AND c.window_start_minutes = l.window_start_minutes
+ AND c.window_end_minutes = l.window_end_minutes
+ AND c.author = l.author
+ AND c.entry_comment_fullname = l.entry_comment_fullname;
+
+
+-- ============================================================
+-- 2. Parallel candidate tables
+--
+-- In query 3a, section 7 we created 4 tables of candidate conversations,
+-- one for the single conversation candidates and one for the multiconversations 
+-- for each definition. Here, we create 2 new candidates:
+-- 1. expanded_single_conversation_candidates_cumulative - this filters the
+--    original single conversation table, so that only single candidates with
+--    no same author prior comments in (0, bin end] remain
+-- 2. expanded_multi_conversation_candidates_def1_cumulative - filters the original
+--    def 1 table, which only retains rows where there is exactly one total
+--    prior comment in (0, bin end].
+--
+-- The key thing to note is that both are strict subsets of the legacy candidate tables, 
+-- so we reuse their full feature schema and only change candidate identifiers and definition
+-- labels. No legacy candidate table is overwritten.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, author, single_anchor_created_utc
+AS
+SELECT
+  CONCAT(
+    'single_cumulative:',
+    s.target_subreddit, ':',
+    s.window_label, ':',
+    s.single_anchor_comment_fullname
+  ) AS single_conversation_candidate_id,
+  s.* EXCEPT(single_conversation_candidate_id)
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}` AS s
+JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_cumulative_lookback_summary_${RUN_ID}` AS c
+  ON s.target_subreddit = c.target_subreddit
+ AND s.window_start_minutes = c.window_start_minutes
+ AND s.window_end_minutes = c.window_end_minutes
+ AND s.author = c.author
+ AND s.single_anchor_comment_fullname = c.entry_comment_fullname
+WHERE c.is_cumulative_single_conversation_candidate;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+CLUSTER BY target_subreddit, window_end_minutes, prior_context_type, author
+AS
+SELECT
+  CONCAT(
+    'def1_cumulative:',
+    m.target_subreddit, ':',
+    m.window_label, ':',
+    m.multi_anchor_comment_fullname, ':',
+    m.prior_comment_fullname
+  ) AS multi_conversation_candidate_id,
+  'def1_cumulative_exclusive_singleton' AS multi_definition,
+  m.* EXCEPT(multi_conversation_candidate_id, multi_definition)
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}` AS m
+JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_cumulative_lookback_summary_${RUN_ID}` AS c
+  ON m.target_subreddit = c.target_subreddit
+ AND m.window_start_minutes = c.window_start_minutes
+ AND m.window_end_minutes = c.window_end_minutes
+ AND m.author = c.author
+ AND m.multi_anchor_comment_fullname = c.entry_comment_fullname
+WHERE c.is_cumulative_def1_candidate;
+
+
+-- ============================================================
+-- 3. Row-level transition audit
+--
+-- Every legacy Def 1 or legacy single candidate receives one transition
+-- record. The table shows whether it survives the cumulative restriction and
+-- why it fails when it does not.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_transition_rows_${RUN_ID}`
+CLUSTER BY window_end_minutes, candidate_family, target_subreddit, author
+AS
+WITH legacy_candidates AS (
+  SELECT
+    'single_conversation' AS candidate_family,
+    s.single_conversation_candidate_id AS legacy_candidate_id,
+    s.target_subreddit,
+    s.target_rank,
+    s.window_start_minutes,
+    s.window_end_minutes,
+    s.window_label,
+    s.author,
+    s.single_anchor_comment_fullname AS entry_comment_fullname,
+    CAST(NULL AS STRING) AS prior_context_type,
+    CAST(NULL AS STRING) AS prior_comment_fullname
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}` AS s
+
+  UNION ALL
+
+  SELECT
+    'def1_multi_conversation' AS candidate_family,
+    m.multi_conversation_candidate_id AS legacy_candidate_id,
+    m.target_subreddit,
+    m.target_rank,
+    m.window_start_minutes,
+    m.window_end_minutes,
+    m.window_label,
+    m.author,
+    m.multi_anchor_comment_fullname AS entry_comment_fullname,
+    m.prior_context_type,
+    m.prior_comment_fullname
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}` AS m
+)
+SELECT
+  l.*,
+  c.cumulative_lookback_end_minutes,
+  c.n_prior_comments_in_declared_bin,
+  c.n_prior_comments_in_cumulative_lookback,
+  c.n_more_recent_prior_comments_outside_declared_bin,
+  c.n_prior_analytic_category_in_declared_bin,
+  c.n_prior_non_analytic_category_in_declared_bin,
+
+  CASE
+    WHEN l.candidate_family = 'single_conversation'
+      AND c.is_cumulative_single_conversation_candidate
+      THEN TRUE
+    WHEN l.candidate_family = 'def1_multi_conversation'
+      AND c.is_cumulative_def1_candidate
+      THEN TRUE
+    ELSE FALSE
+  END AS retained_in_cumulative_implementation,
+
+  CASE
+    WHEN l.candidate_family = 'single_conversation'
+      AND c.is_cumulative_single_conversation_candidate
+      THEN 'cumulative_single_conversation'
+    WHEN l.candidate_family = 'def1_multi_conversation'
+      AND c.is_cumulative_def1_candidate
+      THEN CONCAT('cumulative_def1_', l.prior_context_type)
+    WHEN c.n_more_recent_prior_comments_outside_declared_bin > 0
+      THEN 'excluded_due_to_more_recent_prior_comments'
+    ELSE 'excluded_for_unexpected_rule_mismatch'
+  END AS cumulative_transition_state,
+
+  CASE
+    WHEN l.candidate_family = 'single_conversation'
+      THEN 'legacy_single_conversation'
+    ELSE CONCAT('legacy_def1_', l.prior_context_type)
+  END AS legacy_transition_state
+FROM legacy_candidates AS l
+JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_cumulative_lookback_summary_${RUN_ID}` AS c
+  ON l.target_subreddit = c.target_subreddit
+ AND l.window_start_minutes = c.window_start_minutes
+ AND l.window_end_minutes = c.window_end_minutes
+ AND l.author = c.author
+ AND l.entry_comment_fullname = c.entry_comment_fullname;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_transition_summary_${RUN_ID}`
+AS
+SELECT
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  candidate_family,
+  prior_context_type,
+  legacy_transition_state,
+  cumulative_transition_state,
+  retained_in_cumulative_implementation,
+  COUNT(*) AS n_candidate_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT target_subreddit) AS n_targets,
+  SAFE_DIVIDE(
+    COUNT(*),
+    SUM(COUNT(*)) OVER (
+      PARTITION BY window_start_minutes, window_end_minutes, legacy_transition_state
+    )
+  ) AS share_within_legacy_state
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_transition_rows_${RUN_ID}`
+GROUP BY
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  candidate_family,
+  prior_context_type,
+  legacy_transition_state,
+  cumulative_transition_state,
+  retained_in_cumulative_implementation
+ORDER BY
+  window_start_minutes,
+  candidate_family,
+  prior_context_type,
+  cumulative_transition_state;
+
+
+-- ============================================================
+-- 4. Candidate census under both implementations
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_candidate_census_${RUN_ID}`
+AS
+SELECT
+  'legacy_bin_local' AS implementation,
+  'single_conversation' AS candidate_type,
+  CAST(NULL AS STRING) AS prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  COUNT(*) AS n_instances,
+  COUNT(DISTINCT author) AS n_users
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+GROUP BY
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label
+
+UNION ALL
+
+SELECT
+  'cumulative_lookback' AS implementation,
+  'single_conversation' AS candidate_type,
+  CAST(NULL AS STRING) AS prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  COUNT(*) AS n_instances,
+  COUNT(DISTINCT author) AS n_users
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+GROUP BY
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label
+
+UNION ALL
+
+SELECT
+  'legacy_bin_local' AS implementation,
+  'def1_multi_conversation' AS candidate_type,
+  prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  COUNT(*) AS n_instances,
+  COUNT(DISTINCT author) AS n_users
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+GROUP BY
+  prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label
+
+UNION ALL
+
+SELECT
+  'cumulative_lookback' AS implementation,
+  'def1_multi_conversation' AS candidate_type,
+  prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  COUNT(*) AS n_instances,
+  COUNT(DISTINCT author) AS n_users
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+GROUP BY
+  prior_context_type,
+  target_rank,
+  target_subreddit,
+  window_start_minutes,
+  window_end_minutes,
+  window_label;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_candidate_census_overall_${RUN_ID}`
+AS
+WITH candidate_rows AS (
+
+  SELECT
+    'legacy_bin_local' AS implementation,
+    'single_conversation' AS candidate_type,
+    CAST(NULL AS STRING) AS prior_context_type,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    author
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS implementation,
+    'single_conversation' AS candidate_type,
+    CAST(NULL AS STRING) AS prior_context_type,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    author
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'legacy_bin_local' AS implementation,
+    'def1_multi_conversation' AS candidate_type,
+    prior_context_type,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    author
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+
+  UNION ALL
+
+  SELECT
+    'cumulative_lookback' AS implementation,
+    'def1_multi_conversation' AS candidate_type,
+    prior_context_type,
+    target_subreddit,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    author
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+)
+
+SELECT
+  implementation,
+  candidate_type,
+  prior_context_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  COUNT(*) AS n_instances,
+  COUNT(DISTINCT target_subreddit) AS n_targets_with_support,
+  COUNT(DISTINCT author) AS n_users
+FROM candidate_rows
+GROUP BY
+  implementation,
+  candidate_type,
+  prior_context_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label
+ORDER BY
+  window_start_minutes,
+  candidate_type,
+  prior_context_type,
+  implementation;
+
+
+-- ============================================================
+-- 5. Integrity checks
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_integrity_checks_${RUN_ID}`
+AS
+WITH cumulative_summary AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_entry_cumulative_lookback_summary_${RUN_ID}`
+),
+new_single AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+),
+new_def1 AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+),
+zero_to_five_single_difference AS (
+  SELECT COUNT(*) AS n_violations
+  FROM (
+    SELECT
+      COALESCE(o.target_subreddit, n.target_subreddit) AS target_subreddit,
+      COALESCE(o.author, n.author) AS author,
+      COALESCE(o.single_anchor_comment_fullname, n.single_anchor_comment_fullname)
+        AS single_anchor_comment_fullname
+    FROM (
+      SELECT *
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+      WHERE window_start_minutes = 0 AND window_end_minutes = 5
+    ) AS o
+    FULL OUTER JOIN (
+      SELECT *
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`
+      WHERE window_start_minutes = 0 AND window_end_minutes = 5
+    ) AS n
+      ON o.target_subreddit = n.target_subreddit
+     AND o.author = n.author
+     AND o.single_anchor_comment_fullname = n.single_anchor_comment_fullname
+    WHERE o.single_anchor_comment_fullname IS NULL
+       OR n.single_anchor_comment_fullname IS NULL
+  )
+),
+zero_to_five_def1_difference AS (
+  SELECT COUNT(*) AS n_violations
+  FROM (
+    SELECT
+      COALESCE(o.target_subreddit, n.target_subreddit) AS target_subreddit,
+      COALESCE(o.author, n.author) AS author,
+      COALESCE(o.multi_anchor_comment_fullname, n.multi_anchor_comment_fullname)
+        AS multi_anchor_comment_fullname,
+      COALESCE(o.prior_comment_fullname, n.prior_comment_fullname)
+        AS prior_comment_fullname,
+      COALESCE(o.prior_context_type, n.prior_context_type) AS prior_context_type
+    FROM (
+      SELECT *
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+      WHERE window_start_minutes = 0 AND window_end_minutes = 5
+    ) AS o
+    FULL OUTER JOIN (
+      SELECT *
+      FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`
+      WHERE window_start_minutes = 0 AND window_end_minutes = 5
+    ) AS n
+      ON o.target_subreddit = n.target_subreddit
+     AND o.author = n.author
+     AND o.multi_anchor_comment_fullname = n.multi_anchor_comment_fullname
+     AND o.prior_comment_fullname = n.prior_comment_fullname
+     AND o.prior_context_type = n.prior_context_type
+    WHERE o.multi_anchor_comment_fullname IS NULL
+       OR n.multi_anchor_comment_fullname IS NULL
+  )
+)
+SELECT
+  'cumulative_summary' AS check_group,
+  'cumulative_count_is_at_least_declared_bin_count' AS check_name,
+  'critical' AS severity,
+  COUNTIF(
+    n_prior_comments_in_cumulative_lookback < n_prior_comments_in_declared_bin
+    OR n_more_recent_prior_comments_outside_declared_bin < 0
+  ) AS n_violations,
+  COUNT(*) AS n_units_checked,
+  COUNTIF(
+    n_prior_comments_in_cumulative_lookback < n_prior_comments_in_declared_bin
+    OR n_more_recent_prior_comments_outside_declared_bin < 0
+  ) = 0 AS passed,
+  'Cumulative lookback counts must include all declared-bin prior comments.' AS detail
+FROM cumulative_summary
+
+UNION ALL
+
+SELECT
+  'cumulative_single',
+  'single_candidates_have_zero_cumulative_prior_comments',
+  'critical',
+  COUNTIF(c.n_prior_comments_in_cumulative_lookback != 0),
+  COUNT(*),
+  COUNTIF(c.n_prior_comments_in_cumulative_lookback != 0) = 0,
+  'Cumulative single candidates require no prior comments in (0, bin end].'
+FROM new_single AS s
+JOIN cumulative_summary AS c
+  ON s.target_subreddit = c.target_subreddit
+ AND s.window_start_minutes = c.window_start_minutes
+ AND s.window_end_minutes = c.window_end_minutes
+ AND s.author = c.author
+ AND s.single_anchor_comment_fullname = c.entry_comment_fullname
+
+UNION ALL
+
+SELECT
+  'cumulative_def1',
+  'def1_candidates_have_exactly_one_cumulative_analytic_prior_in_declared_bin',
+  'critical',
+  COUNTIF(
+    c.n_prior_comments_in_cumulative_lookback != 1
+    OR c.n_prior_comments_in_declared_bin != 1
+    OR c.n_prior_analytic_category_in_declared_bin != 1
+    OR c.n_more_recent_prior_comments_outside_declared_bin != 0
+  ),
+  COUNT(*),
+  COUNTIF(
+    c.n_prior_comments_in_cumulative_lookback != 1
+    OR c.n_prior_comments_in_declared_bin != 1
+    OR c.n_prior_analytic_category_in_declared_bin != 1
+    OR c.n_more_recent_prior_comments_outside_declared_bin != 0
+  ) = 0,
+  'Cumulative Def 1 requires exactly one analytic prior in the full cumulative lookback, located in the declared bin.'
+FROM new_def1 AS m
+JOIN cumulative_summary AS c
+  ON m.target_subreddit = c.target_subreddit
+ AND m.window_start_minutes = c.window_start_minutes
+ AND m.window_end_minutes = c.window_end_minutes
+ AND m.author = c.author
+ AND m.multi_anchor_comment_fullname = c.entry_comment_fullname
+
+UNION ALL
+
+SELECT
+  'equivalence',
+  'zero_to_five_single_candidates_are_unchanged',
+  'critical',
+  n_violations,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`
+    WHERE window_start_minutes = 0 AND window_end_minutes = 5),
+  n_violations = 0,
+  'For the 0-5 minute bin, bin-local and cumulative single definitions are identical.'
+FROM zero_to_five_single_difference
+
+UNION ALL
+
+SELECT
+  'equivalence',
+  'zero_to_five_def1_candidates_are_unchanged',
+  'critical',
+  n_violations,
+  (SELECT COUNT(*) FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`
+    WHERE window_start_minutes = 0 AND window_end_minutes = 5),
+  n_violations = 0,
+  'For the 0-5 minute bin, bin-local and cumulative Def 1 definitions are identical.'
+FROM zero_to_five_def1_difference;
+
+
+-- ============================================================
+-- 6. Compact audit summary
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_audit_run_summary_${RUN_ID}`
+AS
+SELECT
+  P_RUN_ID AS run_id,
+  CURRENT_TIMESTAMP() AS created_at,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_${RUN_ID}`)
+    AS n_legacy_single_candidates,
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_single_conversation_candidates_cumulative_${RUN_ID}`)
+    AS n_cumulative_single_candidates,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_${RUN_ID}`)
+    AS n_legacy_def1_candidates,
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_multi_conversation_candidates_def1_cumulative_${RUN_ID}`)
+    AS n_cumulative_def1_candidates,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_transition_rows_${RUN_ID}`
+   WHERE NOT retained_in_cumulative_implementation)
+    AS n_legacy_candidates_excluded_by_cumulative_rule,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_integrity_checks_${RUN_ID}`
+   WHERE severity = 'critical' AND NOT passed)
+    AS n_failed_critical_integrity_checks;

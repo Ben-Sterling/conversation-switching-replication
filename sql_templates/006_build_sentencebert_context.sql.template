@@ -1,0 +1,497 @@
+-- ============================================================
+-- 004c_build_cumulative_def1_sentencebert_relevance_context.sql
+--
+-- Purpose:
+--   Post-004a enrichment for a SentenceBERT topical-relevance outcome among
+--   cumulative-lookback Def 1 selected anchors.
+--
+-- Unit:
+--   One selected focal anchor comment from:
+--     comparison_implementation = cumulative_lookback
+--     multi_definition         = def1_cumulative_exclusive_singleton
+--
+-- Relevance reference:
+--   * all anchors: focal post title + selftext
+--   * nested anchors: focal post title + selftext + direct parent comment
+--
+-- This script does NOT rerun 003a, 003d, or 004a. It relies on 004a's
+-- selected-conversation table, which retained the anchor body, post ID, and
+-- direct-parent comment ID required for a later contextual lookup.
+--
+-- Raw lookup sources:
+--   `${PROJECT_ID}.${RAW_POSTS_DATASET}.*`
+--   `${PROJECT_ID}.${RAW_COMMENTS_DATASET}.*`
+--
+-- The raw-month lookup starts in ${CONTEXT_LOOKUP_START_MONTH} rather than
+-- 2015_01 so early-2015 anchors can retrieve late-2014 posts or parents.
+-- Review the generated audit table before running SentenceBERT scoring.
+-- ============================================================
+
+DECLARE P_RUN_ID STRING DEFAULT '${RUN_ID}';
+
+CREATE SCHEMA IF NOT EXISTS `${PROJECT_ID}.${OUTPUT_DATASET}`
+OPTIONS(location = 'US');
+
+
+-- ============================================================
+-- 1. Cumulative Def 1 selected anchors
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_selected_anchors_cumulative_def1_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, conversation_type, anchor_comment_fullname
+AS
+SELECT
+  sampled_pair_id,
+  analysis_sample_type,
+  sampled_rank_within_target_context_bin,
+  pair_candidate_id,
+
+  comparison_implementation,
+  multi_definition,
+
+  target_subreddit,
+  target_rank,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  author,
+
+  conversation_type,
+  is_multi_conversation,
+
+  post_fullname,
+  post_id,
+
+  anchor_comment_fullname,
+  anchor_comment_id,
+  anchor_parent_id,
+  anchor_parent_comment_id,
+  anchor_created_utc,
+  anchor_created_ts,
+  anchor_score,
+  anchor_body,
+  anchor_length,
+  anchor_comment_level,
+  anchor_is_top_level
+
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_selected_conversations_v2_cumulative_def1_${RUN_ID}`
+WHERE comparison_implementation = 'cumulative_lookback'
+  AND multi_definition = 'def1_cumulative_exclusive_singleton';
+
+
+-- ============================================================
+-- 2. Raw post and direct-parent-comment lookups
+--
+-- These reads are intentionally restricted to IDs used by selected anchors.
+-- The archive itself remains month-sharded, so BigQuery must inspect the
+-- specified historical monthly tables to recover IDs whose creation month is
+-- not stored in the 004a selected-conversation output.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_post_lookup_cumulative_def1_${RUN_ID}`
+CLUSTER BY post_id
+AS
+WITH wanted_posts AS (
+  SELECT DISTINCT
+    CAST(post_id AS STRING) AS post_id
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_selected_anchors_cumulative_def1_${RUN_ID}`
+  WHERE post_id IS NOT NULL
+    AND TRIM(CAST(post_id AS STRING)) != ''
+),
+raw_post_matches AS (
+  SELECT
+    CAST(p.id AS STRING) AS post_id,
+    CAST(p.created_utc AS INT64) AS post_created_utc,
+    LOWER(TRIM(CAST(p.subreddit AS STRING))) AS post_subreddit,
+    CAST(p.title AS STRING) AS post_title,
+    CAST(p.selftext AS STRING) AS post_selftext,
+    _TABLE_SUFFIX AS source_month_suffix,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY CAST(p.id AS STRING)
+      ORDER BY
+        IF(
+          _TABLE_SUFFIX = FORMAT_TIMESTAMP(
+            '%Y_%m',
+            TIMESTAMP_SECONDS(CAST(p.created_utc AS INT64))
+          ),
+          1,
+          0
+        ) DESC,
+        _TABLE_SUFFIX ASC
+    ) AS source_duplicate_rank
+  FROM `${PROJECT_ID}.${RAW_POSTS_DATASET}.*` AS p
+  JOIN wanted_posts AS w
+    ON CAST(p.id AS STRING) = w.post_id
+  WHERE _TABLE_SUFFIX BETWEEN '${CONTEXT_LOOKUP_START_MONTH}' AND '${END_MONTH}'
+)
+SELECT
+  * EXCEPT(source_duplicate_rank)
+FROM raw_post_matches
+WHERE source_duplicate_rank = 1;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_parent_lookup_cumulative_def1_${RUN_ID}`
+CLUSTER BY parent_comment_id
+AS
+WITH wanted_parents AS (
+  SELECT DISTINCT
+    CAST(anchor_parent_comment_id AS STRING) AS parent_comment_id
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_selected_anchors_cumulative_def1_${RUN_ID}`
+  WHERE anchor_parent_comment_id IS NOT NULL
+    AND TRIM(CAST(anchor_parent_comment_id AS STRING)) != ''
+),
+raw_parent_matches AS (
+  SELECT
+    CAST(c.id AS STRING) AS parent_comment_id,
+    CONCAT('t1_', CAST(c.id AS STRING)) AS parent_comment_fullname,
+    CAST(c.created_utc AS INT64) AS parent_comment_created_utc,
+    LOWER(TRIM(CAST(c.subreddit AS STRING))) AS parent_comment_subreddit,
+    CAST(c.author AS STRING) AS parent_comment_author,
+    CAST(c.body AS STRING) AS parent_comment_body,
+    _TABLE_SUFFIX AS source_month_suffix,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY CAST(c.id AS STRING)
+      ORDER BY
+        IF(
+          _TABLE_SUFFIX = FORMAT_TIMESTAMP(
+            '%Y_%m',
+            TIMESTAMP_SECONDS(CAST(c.created_utc AS INT64))
+          ),
+          1,
+          0
+        ) DESC,
+        _TABLE_SUFFIX ASC
+    ) AS source_duplicate_rank
+  FROM `${PROJECT_ID}.${RAW_COMMENTS_DATASET}.*` AS c
+  JOIN wanted_parents AS w
+    ON CAST(c.id AS STRING) = w.parent_comment_id
+  WHERE _TABLE_SUFFIX BETWEEN '${CONTEXT_LOOKUP_START_MONTH}' AND '${END_MONTH}'
+)
+SELECT
+  * EXCEPT(source_duplicate_rank)
+FROM raw_parent_matches
+WHERE source_duplicate_rank = 1;
+
+
+-- ============================================================
+-- 3. Relevance-scoring input
+--
+-- `post_title_selftext` is the literal title + selftext concatenation.
+-- SentenceBERT-specific cleaning and token-budget truncation occur in Colab,
+-- not here, so this table remains an auditable raw-context artifact.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, conversation_type, anchor_comment_fullname
+AS
+WITH joined AS (
+  SELECT
+    a.*,
+
+    p.post_created_utc,
+    p.post_subreddit,
+    p.post_title,
+    p.post_selftext,
+    p.source_month_suffix AS post_source_month_suffix,
+
+    pc.parent_comment_fullname,
+    pc.parent_comment_created_utc,
+    pc.parent_comment_subreddit,
+    pc.parent_comment_author,
+    pc.parent_comment_body,
+    pc.source_month_suffix AS parent_source_month_suffix
+
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_selected_anchors_cumulative_def1_${RUN_ID}` AS a
+  LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_post_lookup_cumulative_def1_${RUN_ID}` AS p
+    USING (post_id)
+  LEFT JOIN `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_parent_lookup_cumulative_def1_${RUN_ID}` AS pc
+    ON a.anchor_parent_comment_id = pc.parent_comment_id
+)
+SELECT
+  *,
+
+  anchor_parent_comment_id IS NOT NULL AS anchor_has_direct_parent,
+  anchor_comment_level = 'top_level_comment' AS anchor_is_top_level_from_level,
+
+  NULLIF(
+    TRIM(
+      CONCAT(
+        COALESCE(post_title, ''),
+        IF(
+          NULLIF(TRIM(COALESCE(post_selftext, '')), '') IS NULL,
+          '',
+          CONCAT('\n\n', post_selftext)
+        )
+      )
+    ),
+    ''
+  ) AS post_title_selftext,
+
+  NULLIF(TRIM(COALESCE(anchor_body, '')), '') IS NOT NULL
+    AS anchor_has_usable_raw_text,
+  NULLIF(TRIM(COALESCE(post_title, '')), '') IS NOT NULL
+    OR NULLIF(TRIM(COALESCE(post_selftext, '')), '') IS NOT NULL
+    AS post_has_usable_raw_context,
+  NULLIF(TRIM(COALESCE(parent_comment_body, '')), '') IS NOT NULL
+    AS direct_parent_has_usable_raw_text,
+
+  CASE
+    WHEN NULLIF(TRIM(COALESCE(anchor_body, '')), '') IS NULL
+      THEN 'missing_anchor_text'
+    WHEN (
+      NULLIF(TRIM(COALESCE(post_title, '')), '') IS NOT NULL
+      OR NULLIF(TRIM(COALESCE(post_selftext, '')), '') IS NOT NULL
+    )
+    AND anchor_parent_comment_id IS NOT NULL
+    AND NULLIF(TRIM(COALESCE(parent_comment_body, '')), '') IS NOT NULL
+      THEN 'post_plus_direct_parent'
+    WHEN (
+      NULLIF(TRIM(COALESCE(post_title, '')), '') IS NOT NULL
+      OR NULLIF(TRIM(COALESCE(post_selftext, '')), '') IS NOT NULL
+    )
+      THEN 'post_only'
+    WHEN anchor_parent_comment_id IS NOT NULL
+      AND NULLIF(TRIM(COALESCE(parent_comment_body, '')), '') IS NOT NULL
+      THEN 'direct_parent_only'
+    ELSE 'missing_relevance_context'
+  END AS intended_relevance_context_type
+FROM joined;
+
+
+-- ============================================================
+-- 4. Audits and run summary
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_audit_cumulative_def1_${RUN_ID}`
+AS
+SELECT
+  comparison_implementation,
+  multi_definition,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  conversation_type,
+
+  COUNT(*) AS n_anchor_rows,
+  COUNT(DISTINCT sampled_pair_id) AS n_sampled_pairs,
+  COUNT(DISTINCT anchor_comment_fullname) AS n_unique_anchor_comments,
+
+  COUNTIF(anchor_has_direct_parent) AS n_nested_anchor_rows,
+  COUNTIF(NOT anchor_has_direct_parent) AS n_top_level_anchor_rows,
+
+  COUNTIF(post_created_utc IS NOT NULL) AS n_post_lookup_matches,
+  COUNTIF(post_created_utc IS NULL) AS n_missing_post_lookup,
+
+  COUNTIF(anchor_has_direct_parent AND parent_comment_fullname IS NOT NULL)
+    AS n_direct_parent_lookup_matches,
+  COUNTIF(anchor_has_direct_parent AND parent_comment_fullname IS NULL)
+    AS n_missing_direct_parent_lookup,
+
+  COUNTIF(post_has_usable_raw_context) AS n_usable_post_contexts,
+  COUNTIF(
+    anchor_has_direct_parent
+    AND direct_parent_has_usable_raw_text
+  ) AS n_usable_direct_parent_contexts,
+
+  COUNTIF(intended_relevance_context_type = 'post_plus_direct_parent')
+    AS n_post_plus_parent_contexts,
+  COUNTIF(intended_relevance_context_type = 'post_only')
+    AS n_post_only_contexts,
+  COUNTIF(intended_relevance_context_type = 'direct_parent_only')
+    AS n_parent_only_contexts,
+  COUNTIF(intended_relevance_context_type = 'missing_relevance_context')
+    AS n_missing_relevance_contexts,
+  COUNTIF(intended_relevance_context_type = 'missing_anchor_text')
+    AS n_missing_anchor_texts
+
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`
+GROUP BY
+  comparison_implementation,
+  multi_definition,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  conversation_type;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_integrity_checks_cumulative_def1_${RUN_ID}`
+AS
+WITH selected_rows AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_selected_anchors_cumulative_def1_${RUN_ID}`
+),
+input_rows AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`
+)
+SELECT
+  'selected_stream' AS check_group,
+  'only_cumulative_def1_rows_are_retained' AS check_name,
+  'critical' AS severity,
+  COUNTIF(
+    comparison_implementation != 'cumulative_lookback'
+    OR multi_definition != 'def1_cumulative_exclusive_singleton'
+  ) AS n_violations,
+  COUNT(*) AS n_units_checked,
+  COUNTIF(
+    comparison_implementation != 'cumulative_lookback'
+    OR multi_definition != 'def1_cumulative_exclusive_singleton'
+  ) = 0 AS passed,
+  'The relevance input must include only cumulative-lookback Def 1 selected anchors.' AS detail
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'selected_anchors',
+  'one_row_per_selected_anchor_comment',
+  'critical',
+  COUNT(*) - COUNT(DISTINCT anchor_comment_fullname),
+  COUNT(*),
+  COUNT(*) = COUNT(DISTINCT anchor_comment_fullname),
+  'No selected anchor comment may appear more than once in the cumulative Def 1 relevance input.'
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'selected_anchors',
+  'input_row_count_matches_selected_anchor_row_count',
+  'critical',
+  ABS(
+    (SELECT COUNT(*) FROM input_rows)
+    - (SELECT COUNT(*) FROM selected_rows)
+  ),
+  (SELECT COUNT(*) FROM selected_rows),
+  (SELECT COUNT(*) FROM input_rows)
+    = (SELECT COUNT(*) FROM selected_rows),
+  'The contextual lookup must retain every selected anchor row.'
+
+UNION ALL
+
+SELECT
+  'selected_anchors',
+  'anchor_bodies_are_nonblank',
+  'critical',
+  COUNTIF(anchor_has_usable_raw_text IS FALSE),
+  COUNT(*),
+  COUNTIF(anchor_has_usable_raw_text IS FALSE) = 0,
+  '004a selected anchors should retain usable raw body text.'
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'nesting',
+  'top_level_rows_do_not_claim_a_direct_parent_comment',
+  'critical',
+  COUNTIF(
+    anchor_comment_level = 'top_level_comment'
+    AND anchor_parent_comment_id IS NOT NULL
+  ),
+  COUNT(*),
+  COUNTIF(
+    anchor_comment_level = 'top_level_comment'
+    AND anchor_parent_comment_id IS NOT NULL
+  ) = 0,
+  'Top-level comments should have a post parent, not a direct parent comment ID.'
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'post_lookup',
+  'selected_posts_missing_from_raw_post_lookup',
+  'warning',
+  COUNTIF(post_created_utc IS NULL),
+  COUNT(*),
+  COUNTIF(post_created_utc IS NULL) = 0,
+  'Missing post lookups may reflect an insufficient historical lookup window or archive coverage.'
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'parent_lookup',
+  'nested_anchors_missing_direct_parent_from_raw_comment_lookup',
+  'warning',
+  COUNTIF(anchor_has_direct_parent AND parent_comment_fullname IS NULL),
+  COUNTIF(anchor_has_direct_parent),
+  COUNTIF(anchor_has_direct_parent AND parent_comment_fullname IS NULL) = 0,
+  'Missing direct-parent lookups may reflect an insufficient historical lookup window or archive coverage.'
+FROM input_rows
+
+UNION ALL
+
+SELECT
+  'relevance_context',
+  'anchors_without_any_usable_post_or_direct_parent_context',
+  'warning',
+  COUNTIF(intended_relevance_context_type = 'missing_relevance_context'),
+  COUNT(*),
+  COUNTIF(intended_relevance_context_type = 'missing_relevance_context') = 0,
+  'These rows will be retained but receive a missing SentenceBERT relevance score.'
+FROM input_rows;
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_run_summary_cumulative_def1_${RUN_ID}`
+AS
+SELECT
+  P_RUN_ID AS run_id,
+  '${CONTEXT_LOOKUP_START_MONTH}' AS raw_lookup_start_month,
+  '${END_MONTH}' AS raw_lookup_end_month,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`)
+    AS n_anchor_rows,
+
+  (SELECT COUNT(DISTINCT sampled_pair_id)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`)
+    AS n_sampled_pairs,
+
+  (SELECT COUNTIF(post_created_utc IS NULL)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`)
+    AS n_missing_post_lookups,
+
+  (SELECT COUNTIF(anchor_has_direct_parent AND parent_comment_fullname IS NULL)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`)
+    AS n_missing_direct_parent_lookups,
+
+  (SELECT COUNTIF(intended_relevance_context_type = 'missing_relevance_context')
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_input_cumulative_def1_${RUN_ID}`)
+    AS n_missing_relevance_contexts,
+
+  (SELECT COUNT(*)
+   FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_integrity_checks_cumulative_def1_${RUN_ID}`
+   WHERE severity = 'critical' AND NOT passed)
+    AS n_failed_critical_integrity_checks,
+
+  CURRENT_TIMESTAMP() AS created_at;
+
+
+-- ============================================================
+-- 5. Quick inspection
+-- ============================================================
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_run_summary_cumulative_def1_${RUN_ID}`;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_integrity_checks_cumulative_def1_${RUN_ID}`
+ORDER BY severity, check_group, check_name;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_sentencebert_relevance_context_audit_cumulative_def1_${RUN_ID}`
+ORDER BY window_start_minutes, prior_context_type, conversation_type;
