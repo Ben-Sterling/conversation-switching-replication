@@ -2,7 +2,7 @@
 
 This repository contains the public analysis pipeline for a study of how a user's immediately preceding Reddit conversation context relates to the quality and destination of a subsequent comment in a focal political discussion.
 
-The pipeline is designed for researchers with authorized access to compatible Reddit data in BigQuery. It does **not** include raw Reddit text, BigQuery tables, trained model outputs, API credentials, or completed analysis artifacts.
+The pipeline is designed for researchers with authorized access to compatible Reddit data in BigQuery.
 
 ## What the pipeline estimates
 
@@ -12,7 +12,7 @@ The core analyses compare a single-conversation reference state with three multi
 - a prior comment in a different political subreddit
 - a prior comment in a nonpolitical subreddit
 
-The principal design uses cumulative Definition 1 eligibility: an anchor has exactly one eligible analytic prior in the relevant cumulative lookback, located in the declared lag bin, with no more-recent eligible activity. The lag bins are 0–5, 5–10, and 10–15 minutes before the focal anchor comment.
+The principal design uses an anchor that has exactly one eligible analytic prior in the relevant cumulative lookback, located in the declared lag bin, with no more-recent eligible activity. The lag bins are 0–5, 5–10, and 10–15 minutes before the focal anchor comment.
 
 The repository also includes a one-hour conditional destination analysis. Among anchors followed by an observed next comment within one hour, it models whether that first subsequent comment returns to the focal thread rather than occurring elsewhere.
 
@@ -33,8 +33,6 @@ requirements-colab.txt        Supplemental notebook dependencies
 docs/pipeline.md              Detailed execution map
 ```
 
-Generated SQL, local configuration, model objects, tables, figures, and other run artifacts are intentionally ignored by Git.
-
 ## Requirements
 
 - A current Python 3 installation with `pip`
@@ -42,7 +40,7 @@ Generated SQL, local configuration, model objects, tables, figures, and other ru
 - Authorized access to the required Reddit source tables in Google BigQuery
 - A Google Cloud project with permission to create and query the configured output dataset
 - A Google Colab or equivalent Python environment for the four annotation notebooks
-- An OpenAI API credential for the toxicity notebook, when that stage is enabled
+- An OpenAI API credential
 
 ## Setup
 
