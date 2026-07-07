@@ -22,6 +22,9 @@
 #   E. Optional formal matched-pair comparison of implementation effects within
 #      each bin × prior-context cell.
 #   F. Categorical prior-feedback models among multi-conversation anchors.
+#   G. Cumulative Def 1 state-only SentenceBERT relevance models:
+#      post-topic relevance and direct-parent responsiveness.
+#   H. Cumulative Def 1 state-only OpenAI toxicity models.
 #
 # The two design streams are never combined into a matched pair. Each pair ID
 # is namespaced by comparison implementation and definition before modeling.
@@ -119,6 +122,29 @@ RUN_POOLED_MATCHED_PAIR_FE_MODELS <- TRUE
 RUN_IMPLEMENTATION_DIFFERENCE_MODELS <- TRUE
 RUN_PRIOR_FEEDBACK_BIN_MODELS <- TRUE
 
+# Optional enriched-outcome modules. Both are intentionally restricted to
+# cumulative-lookback Definition 1 and the state-only mixed-model family.
+# If a local cache is absent, the script downloads the score table from BigQuery.
+RUN_CUMULATIVE_DEF1_SBERT_STATE_MODELS <- TRUE
+DOWNLOAD_SBERT_SCORES <- FALSE
+
+SBERT_SCORE_TABLE <- glue::glue(
+  "{PROJECT_ID}.{DATASET_ID}.expanded_sentencebert_relevance_two_dv_scores_cumulative_def1_{RUN_ID}"
+)
+SBERT_ANALYSIS_DEFINITION <- "cumulative_def1_lookback"
+SBERT_COMPARISON_IMPLEMENTATION <- "cumulative_lookback"
+SBERT_MULTI_DEFINITION <- "def1_cumulative_exclusive_singleton"
+
+RUN_CUMULATIVE_DEF1_TOXICITY_STATE_MODELS <- TRUE
+DOWNLOAD_TOXICITY_SCORES <- FALSE
+
+TOXICITY_SCORE_TABLE <- glue::glue(
+  "{PROJECT_ID}.{DATASET_ID}.expanded_openai_toxicity_scored_anchor_roles_cumulative_def1_{RUN_ID}"
+)
+TOXICITY_ANALYSIS_DEFINITION <- "cumulative_def1_lookback"
+TOXICITY_COMPARISON_IMPLEMENTATION <- "cumulative_lookback"
+TOXICITY_MULTI_DEFINITION <- "def1_cumulative_exclusive_singleton"
+
 USE_GLMMTMB_FOR_BINOMIAL <- HAS_GLMMTMB
 INCLUDE_POST_CONTROLS_DEFAULT <- TRUE
 REQUIRE_POST_CONTROLS_WHEN_INCLUDED <- TRUE
@@ -137,6 +163,16 @@ dir.create(AUDIT_DIR, recursive = TRUE, showWarnings = FALSE)
 LOCAL_FEATURE_PATH <- file.path(
   OUT_DIR,
   "expanded_switching_model_features_v2_legacy_def1_vs_cumulative.parquet"
+)
+
+
+LOCAL_SBERT_SCORE_PATH <- file.path(
+  OUT_DIR,
+  "sentencebert_relevance_two_dv_scores_cumulative_def1.parquet"
+)
+LOCAL_TOXICITY_SCORE_PATH <- file.path(
+  OUT_DIR,
+  "openai_toxicity_scored_anchor_roles_cumulative_def1.parquet"
 )
 
 
@@ -490,6 +526,230 @@ message_ts("Feature rows: ", scales::comma(nrow(feature_df)))
 message_ts("Authors: ", scales::comma(n_distinct(feature_df$author)))
 message_ts("Raw pair identifiers: ", scales::comma(n_distinct(feature_df$sampled_pair_id)))
 
+# ============================================================
+# 3b. Read SentenceBERT two-DV scores for cumulative Def 1
+# ============================================================
+#
+# This is intentionally a separate table from the 007a feature table. It was
+# built after sampling because post title/selftext and direct-parent text are
+# outcome-specific context fields. Scores are joined only to the designated
+# cumulative-lookback Def 1 stream.
+sbert_scores_df <- tibble()
+
+download_sbert_scores_safely <- function() {
+  query <- glue::glue(
+    "SELECT\n",
+    "  sampled_pair_id,\n",
+    "  comparison_implementation,\n",
+    "  multi_definition,\n",
+    "  anchor_comment_fullname,\n",
+    "  post_relevance_score_status,\n",
+    "  direct_parent_responsiveness_score_status,\n",
+    "  relevance_to_post_cosine_similarity,\n",
+    "  responsiveness_to_direct_parent_cosine_similarity,\n",
+    "  post_clean_word_len,\n",
+    "  direct_parent_clean_word_len\n",
+    "FROM `{SBERT_SCORE_TABLE}`\n",
+    "WHERE comparison_implementation = '{SBERT_COMPARISON_IMPLEMENTATION}'\n",
+    "  AND multi_definition = '{SBERT_MULTI_DEFINITION}'"
+  )
+
+  message_ts("Downloading SentenceBERT score table: ", SBERT_SCORE_TABLE)
+  bigrquery::bq_project_query(PROJECT_ID, query) |>
+    bigrquery::bq_table_download(
+      bigint = "integer64",
+      page_size = 3000,
+      api = "json"
+    ) |>
+    as_tibble()
+}
+
+if (RUN_CUMULATIVE_DEF1_SBERT_STATE_MODELS) {
+  if (DOWNLOAD_SBERT_SCORES || !file.exists(LOCAL_SBERT_SCORE_PATH)) {
+    sbert_scores_df <- download_sbert_scores_safely()
+    arrow::write_parquet(sbert_scores_df, LOCAL_SBERT_SCORE_PATH)
+  } else {
+    message_ts("Reading local SentenceBERT score parquet: ", LOCAL_SBERT_SCORE_PATH)
+    sbert_scores_df <- arrow::read_parquet(LOCAL_SBERT_SCORE_PATH) |>
+      as_tibble()
+  }
+
+  if (nrow(sbert_scores_df) == 0) {
+    stop(
+      "SentenceBERT score table is empty. Confirm that the two-DV SentenceBERT ",
+      "Colab wrote expanded_sentencebert_relevance_two_dv_scores_cumulative_def1."
+    )
+  }
+
+  sbert_scores_df <- sbert_scores_df |>
+    mutate(
+      comparison_implementation = factor(
+        as.character(comparison_implementation),
+        levels = MODEL_STREAMS$comparison_implementation
+      ),
+      multi_definition = factor(
+        as.character(multi_definition),
+        levels = MODEL_STREAMS$multi_definition
+      ),
+      sampled_pair_id = as.character(sampled_pair_id),
+      anchor_comment_fullname = as.character(anchor_comment_fullname),
+      post_relevance_score_status = as.character(post_relevance_score_status),
+      direct_parent_responsiveness_score_status =
+        as.character(direct_parent_responsiveness_score_status),
+      relevance_to_post_cosine_similarity =
+        suppressWarnings(as.numeric(relevance_to_post_cosine_similarity)),
+      responsiveness_to_direct_parent_cosine_similarity =
+        suppressWarnings(as.numeric(responsiveness_to_direct_parent_cosine_similarity)),
+      post_clean_word_len = suppressWarnings(as.numeric(post_clean_word_len)),
+      direct_parent_clean_word_len =
+        suppressWarnings(as.numeric(direct_parent_clean_word_len))
+    )
+
+  sbert_duplicate_keys <- sbert_scores_df |>
+    count(
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      anchor_comment_fullname,
+      name = "n_rows"
+    ) |>
+    filter(n_rows > 1)
+
+  if (nrow(sbert_duplicate_keys) > 0) {
+    stop(
+      "SentenceBERT score table has duplicate cumulative Def 1 anchor keys. ",
+      "Expected one score row per implementation × definition × sampled pair × anchor."
+    )
+  }
+
+  message_ts(
+    "SentenceBERT score rows: ", scales::comma(nrow(sbert_scores_df)),
+    " | post-topic scores: ",
+    scales::comma(sum(!is.na(sbert_scores_df$relevance_to_post_cosine_similarity))),
+    " | direct-parent scores: ",
+    scales::comma(sum(
+      !is.na(sbert_scores_df$responsiveness_to_direct_parent_cosine_similarity)
+    ))
+  )
+}
+
+
+# ============================================================
+# 3c. Read OpenAI toxicity scores for cumulative Def 1 anchors
+# ============================================================
+#
+# The anchor-role score map retains one row per selected anchor role and the
+# sampled-pair key needed for the outcome join. Annotation status is retained
+# rather than coercing unavailable text to non-toxic.
+toxicity_scores_df <- tibble()
+
+download_toxicity_scores_safely <- function() {
+  query <- glue::glue(
+    "SELECT\n",
+    "  sampled_pair_id,\n",
+    "  comparison_implementation,\n",
+    "  multi_definition,\n",
+    "  comment_fullname AS anchor_comment_fullname,\n",
+    "  toxicity_label,\n",
+    "  toxicity_binary,\n",
+    "  toxicity_annotation_status,\n",
+    "  has_usable_toxicity_text,\n",
+    "  toxicity_model_label,\n",
+    "  toxicity_prompt_version,\n",
+    "  toxicity_response_schema_version\n",
+    "FROM `{TOXICITY_SCORE_TABLE}`\n",
+    "WHERE comparison_implementation = '{TOXICITY_COMPARISON_IMPLEMENTATION}'\n",
+    "  AND multi_definition = '{TOXICITY_MULTI_DEFINITION}'\n",
+    "  AND comment_role = 'anchor'"
+  )
+
+  message_ts("Downloading OpenAI toxicity score table: ", TOXICITY_SCORE_TABLE)
+  bigrquery::bq_project_query(PROJECT_ID, query) |>
+    bigrquery::bq_table_download(
+      bigint = "integer64",
+      page_size = 3000,
+      api = "json"
+    ) |>
+    as_tibble()
+}
+
+if (RUN_CUMULATIVE_DEF1_TOXICITY_STATE_MODELS) {
+  if (DOWNLOAD_TOXICITY_SCORES || !file.exists(LOCAL_TOXICITY_SCORE_PATH)) {
+    toxicity_scores_df <- download_toxicity_scores_safely()
+    arrow::write_parquet(toxicity_scores_df, LOCAL_TOXICITY_SCORE_PATH)
+  } else {
+    message_ts("Reading local OpenAI toxicity score parquet: ", LOCAL_TOXICITY_SCORE_PATH)
+    toxicity_scores_df <- arrow::read_parquet(LOCAL_TOXICITY_SCORE_PATH) |>
+      as_tibble()
+  }
+
+  if (nrow(toxicity_scores_df) == 0) {
+    stop(
+      "OpenAI toxicity score table is empty. Confirm that the Batch parser and ",
+      "upload completed for expanded_openai_toxicity_scored_anchor_roles_cumulative_def1."
+    )
+  }
+
+  toxicity_scores_df <- toxicity_scores_df |>
+    mutate(
+      comparison_implementation = factor(
+        as.character(comparison_implementation),
+        levels = MODEL_STREAMS$comparison_implementation
+      ),
+      multi_definition = factor(
+        as.character(multi_definition),
+        levels = MODEL_STREAMS$multi_definition
+      ),
+      sampled_pair_id = as.character(sampled_pair_id),
+      anchor_comment_fullname = as.character(anchor_comment_fullname),
+      toxicity_label = as.character(toxicity_label),
+      toxicity_binary = suppressWarnings(as.numeric(toxicity_binary)),
+      toxicity_annotation_status = as.character(toxicity_annotation_status),
+      has_usable_toxicity_text = as.logical(has_usable_toxicity_text),
+      toxicity_model_label = as.character(toxicity_model_label),
+      toxicity_prompt_version = as.character(toxicity_prompt_version),
+      toxicity_response_schema_version =
+        as.character(toxicity_response_schema_version)
+    )
+
+  toxicity_duplicate_keys <- toxicity_scores_df |>
+    count(
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      anchor_comment_fullname,
+      name = "n_rows"
+    ) |>
+    filter(n_rows > 1)
+
+  if (nrow(toxicity_duplicate_keys) > 0) {
+    stop(
+      "OpenAI toxicity score table has duplicate cumulative Def 1 anchor keys. ",
+      "Expected one score row per implementation × definition × sampled pair × anchor."
+    )
+  }
+
+  invalid_toxicity_values <- toxicity_scores_df |>
+    filter(
+      toxicity_annotation_status == "completed",
+      !is.na(toxicity_binary),
+      !toxicity_binary %in% c(0, 1)
+    )
+  if (nrow(invalid_toxicity_values) > 0) {
+    stop("Completed OpenAI toxicity annotations contain values other than 0 or 1.")
+  }
+
+  message_ts(
+    "OpenAI toxicity score rows: ", scales::comma(nrow(toxicity_scores_df)),
+    " | completed: ",
+    scales::comma(sum(toxicity_scores_df$toxicity_annotation_status == "completed", na.rm = TRUE)),
+    " | toxic: ",
+    scales::comma(sum(toxicity_scores_df$toxicity_binary == 1, na.rm = TRUE))
+  )
+}
+
+
+
 
 # ============================================================
 # 4. Transform variables and audit design structure
@@ -600,6 +860,134 @@ model_df <- feature_df |>
   ) |>
   ungroup()
 
+if (RUN_CUMULATIVE_DEF1_SBERT_STATE_MODELS) {
+  sbert_join_df <- sbert_scores_df |>
+    select(
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      anchor_comment_fullname,
+      post_relevance_score_status,
+      direct_parent_responsiveness_score_status,
+      relevance_to_post_cosine_similarity,
+      responsiveness_to_direct_parent_cosine_similarity,
+      post_clean_word_len,
+      direct_parent_clean_word_len
+    )
+
+  model_df <- model_df |>
+    left_join(
+      sbert_join_df,
+      by = c(
+        "comparison_implementation",
+        "multi_definition",
+        "sampled_pair_id",
+        "anchor_comment_fullname"
+      )
+    ) |>
+    mutate(
+      post_context_length_log = log1p(pmax(post_clean_word_len, 0)),
+      direct_parent_context_length_log =
+        log1p(pmax(direct_parent_clean_word_len, 0))
+    ) |>
+    group_by(analysis_definition, window_label) |>
+    mutate(
+      post_context_length_log_z = if (all(is.na(post_context_length_log))) {
+        NA_real_
+      } else {
+        z_score(post_context_length_log)
+      },
+      direct_parent_context_length_log_z =
+        if (all(is.na(direct_parent_context_length_log))) {
+          NA_real_
+        } else {
+          z_score(direct_parent_context_length_log)
+        }
+    ) |>
+    ungroup()
+
+  sbert_join_coverage <- model_df |>
+    filter(analysis_definition == SBERT_ANALYSIS_DEFINITION) |>
+    summarise(
+      n_cumulative_anchor_rows = n(),
+      n_rows_with_any_sbert_join =
+        sum(!is.na(post_relevance_score_status) |
+              !is.na(direct_parent_responsiveness_score_status)),
+      n_missing_sbert_join =
+        sum(is.na(post_relevance_score_status) &
+              is.na(direct_parent_responsiveness_score_status)),
+      n_post_topic_scored =
+        sum(post_relevance_score_status == "scored", na.rm = TRUE),
+      n_direct_parent_scored =
+        sum(direct_parent_responsiveness_score_status == "scored", na.rm = TRUE)
+    )
+
+  if (sbert_join_coverage$n_missing_sbert_join > 0) {
+    stop(
+      "Some cumulative Def 1 feature rows did not join to SentenceBERT scores. ",
+      "Inspect the score table keys before modeling."
+    )
+  }
+}
+
+if (RUN_CUMULATIVE_DEF1_TOXICITY_STATE_MODELS) {
+  toxicity_join_df <- toxicity_scores_df |>
+    select(
+      comparison_implementation,
+      multi_definition,
+      sampled_pair_id,
+      anchor_comment_fullname,
+      toxicity_label,
+      toxicity_binary,
+      toxicity_annotation_status,
+      has_usable_toxicity_text,
+      toxicity_model_label,
+      toxicity_prompt_version,
+      toxicity_response_schema_version
+    )
+
+  model_df <- model_df |>
+    left_join(
+      toxicity_join_df,
+      by = c(
+        "comparison_implementation",
+        "multi_definition",
+        "sampled_pair_id",
+        "anchor_comment_fullname"
+      )
+    )
+
+  toxicity_join_coverage <- model_df |>
+    filter(analysis_definition == TOXICITY_ANALYSIS_DEFINITION) |>
+    summarise(
+      n_cumulative_anchor_rows = n(),
+      n_rows_with_toxicity_join = sum(!is.na(toxicity_annotation_status)),
+      n_missing_toxicity_join = sum(is.na(toxicity_annotation_status)),
+      n_completed_annotations =
+        sum(toxicity_annotation_status == "completed", na.rm = TRUE),
+      n_placeholder_or_empty = sum(
+        toxicity_annotation_status == "not_scored_placeholder_or_empty",
+        na.rm = TRUE
+      ),
+      n_missing_or_failed =
+        sum(toxicity_annotation_status == "missing_or_failed", na.rm = TRUE),
+      n_toxic = sum(toxicity_binary == 1, na.rm = TRUE),
+      share_toxic_among_completed = mean(
+        if_else(toxicity_annotation_status == "completed", toxicity_binary, NA_real_),
+        na.rm = TRUE
+      )
+    )
+
+  # A missing join is a key-integrity problem, unlike an intentionally unscored
+  # placeholder or a documented Batch failure. The latter remain missing DVs.
+  if (toxicity_join_coverage$n_missing_toxicity_join > 0) {
+    stop(
+      "Some cumulative Def 1 feature rows did not join to the OpenAI toxicity ",
+      "anchor-role table. Inspect sampled_pair_id and anchor_comment_fullname keys."
+    )
+  }
+}
+
 if (n_distinct(model_df$analysis_definition) != 2) {
   stop("Expected exactly two analysis-definition streams in the model table.")
 }
@@ -629,6 +1017,104 @@ model_readiness_audit <- model_df |>
     .groups = "drop"
   )
 write_csv_safe(model_readiness_audit, "model_readiness_audit.csv", AUDIT_DIR)
+
+# SentenceBERT outcome coverage is reported separately because direct-parent
+# responsiveness is structurally undefined for top-level comments.
+if (RUN_CUMULATIVE_DEF1_SBERT_STATE_MODELS) {
+  sbert_state_only_readiness_audit <- bind_rows(
+    model_df |>
+      filter(analysis_definition == SBERT_ANALYSIS_DEFINITION) |>
+      mutate(
+        outcome_id = "post_topic_relevance_cosine_similarity",
+        outcome_available = post_relevance_score_status == "scored"
+      ) |>
+      group_by(
+        outcome_id,
+        window_label,
+        prior_context_type,
+        conversation_type,
+        conversation_state
+      ) |>
+      summarise(
+        n_selected_anchor_rows = n(),
+        n_outcome_available = sum(outcome_available, na.rm = TRUE),
+        n_outcome_missing = sum(!outcome_available | is.na(outcome_available)),
+        n_distinct_pairs = n_distinct(sampled_pair_id_global),
+        n_distinct_authors = n_distinct(author),
+        .groups = "drop"
+      ),
+
+    model_df |>
+      filter(analysis_definition == SBERT_ANALYSIS_DEFINITION) |>
+      mutate(
+        outcome_id = "direct_parent_responsiveness_cosine_similarity",
+        outcome_available =
+          comment_level == "child_comment" &
+          direct_parent_responsiveness_score_status == "scored"
+      ) |>
+      group_by(
+        outcome_id,
+        window_label,
+        prior_context_type,
+        conversation_type,
+        conversation_state
+      ) |>
+      summarise(
+        n_selected_anchor_rows = n(),
+        n_outcome_available = sum(outcome_available, na.rm = TRUE),
+        n_outcome_missing = sum(!outcome_available | is.na(outcome_available)),
+        n_distinct_pairs = n_distinct(sampled_pair_id_global),
+        n_distinct_authors = n_distinct(author),
+        .groups = "drop"
+      )
+  )
+
+  write_csv_safe(
+    sbert_state_only_readiness_audit,
+    "cumulative_def1_sentencebert_state_only_readiness_audit.csv",
+    AUDIT_DIR
+  )
+}
+
+
+# OpenAI toxicity coverage is audited separately. Unscored placeholders and
+# failed Batch requests remain missing outcomes and are never coded as 0.
+if (RUN_CUMULATIVE_DEF1_TOXICITY_STATE_MODELS) {
+  toxicity_state_only_readiness_audit <- model_df |>
+    filter(analysis_definition == TOXICITY_ANALYSIS_DEFINITION) |>
+    mutate(
+      outcome_id = "openai_toxicity_binary",
+      outcome_available = toxicity_annotation_status == "completed" &
+        toxicity_binary %in% c(0, 1)
+    ) |>
+    group_by(
+      outcome_id,
+      window_label,
+      prior_context_type,
+      conversation_type,
+      conversation_state
+    ) |>
+    summarise(
+      n_selected_anchor_rows = n(),
+      n_outcome_available = sum(outcome_available, na.rm = TRUE),
+      n_outcome_missing = sum(!outcome_available | is.na(outcome_available)),
+      n_toxic = sum(toxicity_binary == 1 & outcome_available, na.rm = TRUE),
+      n_not_toxic = sum(toxicity_binary == 0 & outcome_available, na.rm = TRUE),
+      share_toxic_among_available = mean(
+        if_else(outcome_available, toxicity_binary, NA_real_),
+        na.rm = TRUE
+      ),
+      n_distinct_pairs = n_distinct(sampled_pair_id_global),
+      n_distinct_authors = n_distinct(author),
+      .groups = "drop"
+    )
+
+  write_csv_safe(
+    toxicity_state_only_readiness_audit,
+    "cumulative_def1_openai_toxicity_state_only_readiness_audit.csv",
+    AUDIT_DIR
+  )
+}
 
 pair_structure_audit <- model_df |>
   group_by(sampled_pair_id_global) |>
@@ -1806,6 +2292,641 @@ write_csv_safe(prior_formula_audit_df, "prior_feedback_formula_audit.csv", AUDIT
 
 
 # ============================================================
+# 11b. Cumulative Def 1 SentenceBERT state-only mixed models
+# ============================================================
+#
+# These two outcomes are intentionally modeled only in the cumulative Def 1
+# stream and only with the established state-only mixed-model architecture.
+#
+# 1. Post-topic relevance:
+#    cosine(anchor comment, post title + selftext), using all scorable anchors.
+#
+# 2. Direct-parent responsiveness:
+#    cosine(anchor comment, direct parent), restricted to nested comments with
+#    a recovered and scorable direct-parent text. Top-level anchors are outside
+#    the estimand and are never recoded to zero.
+#
+# Both models include focal-comment length, focal-post engagement controls, and
+# the relevant reference-text length because cosine similarity can vary with
+# the amount of text available in the comparison reference.
+# ============================================================
+
+SBERT_STATE_OUTCOME_SPECS <- tribble(
+  ~outcome_id, ~outcome_var, ~score_status_column, ~require_child_comment,
+  ~include_comment_level, ~reference_length_var, ~reference_length_control,
+  "post_topic_relevance_cosine_similarity",
+  "relevance_to_post_cosine_similarity",
+  "post_relevance_score_status",
+  FALSE,
+  TRUE,
+  "post_context_length_log_z",
+  "post topic-context length (log z-score)",
+
+  "direct_parent_responsiveness_cosine_similarity",
+  "responsiveness_to_direct_parent_cosine_similarity",
+  "direct_parent_responsiveness_score_status",
+  TRUE,
+  FALSE,
+  "direct_parent_context_length_log_z",
+  "direct-parent length (log z-score)"
+)
+
+make_sbert_state_only_formula <- function(outcome_var,
+                                          include_comment_level,
+                                          reference_length_var) {
+  controls <- c("conversation_state")
+
+  if (include_comment_level) {
+    controls <- c(controls, "comment_level")
+  }
+
+  controls <- c(
+    controls,
+    "comment_length_log_z",
+    reference_length_var,
+    "post_score_log_z",
+    "post_num_comments_log_z"
+  )
+
+  random_terms <- c("(1 | author)", "(1 | sampled_pair_id_global)")
+
+  as.formula(
+    paste(
+      outcome_var,
+      "~",
+      paste(c(controls, random_terms), collapse = " + ")
+    )
+  )
+}
+
+prepare_sbert_state_only_data <- function(data, outcome_spec) {
+  outcome_var <- outcome_spec$outcome_var[[1]]
+  score_status_column <- outcome_spec$score_status_column[[1]]
+  reference_length_var <- outcome_spec$reference_length_var[[1]]
+
+  required_cols <- c(
+    outcome_var,
+    score_status_column,
+    "conversation_state",
+    "comment_length_log_z",
+    reference_length_var,
+    "post_score_log_z",
+    "post_num_comments_log_z",
+    "author",
+    "sampled_pair_id_global"
+  )
+
+  if (isTRUE(outcome_spec$include_comment_level[[1]])) {
+    required_cols <- c(required_cols, "comment_level")
+  }
+
+  d <- data |>
+    filter(
+      analysis_definition == SBERT_ANALYSIS_DEFINITION,
+      .data[[score_status_column]] == "scored"
+    )
+
+  if (isTRUE(outcome_spec$require_child_comment[[1]])) {
+    d <- d |> filter(comment_level == "child_comment")
+  }
+
+  d <- filter_nonmissing(d, required_cols) |>
+    droplevels()
+
+  d
+}
+
+count_complete_outcome_pairs <- function(data) {
+  if (nrow(data) == 0) return(0L)
+
+  data |>
+    group_by(sampled_pair_id_global) |>
+    summarise(
+      n_rows = n(),
+      n_single = sum(multi_indicator == 0L),
+      n_multi = sum(multi_indicator == 1L),
+      .groups = "drop"
+    ) |>
+    summarise(
+      n_complete_pairs = sum(
+        n_rows == 2 & n_single == 1 & n_multi == 1
+      )
+    ) |>
+    pull(n_complete_pairs)
+}
+
+sbert_state_tidy <- list()
+sbert_state_glance <- list()
+sbert_state_contrasts <- list()
+sbert_state_emmeans <- list()
+sbert_state_formula_audit <- list()
+
+if (RUN_CUMULATIVE_DEF1_SBERT_STATE_MODELS) {
+  for (window_value in WINDOW_LABEL_LEVELS) {
+    d_window <- model_df |>
+      filter(
+        analysis_definition == SBERT_ANALYSIS_DEFINITION,
+        window_label == window_value
+      ) |>
+      droplevels()
+
+    if (nrow(d_window) == 0) next
+
+    for (i in seq_len(nrow(SBERT_STATE_OUTCOME_SPECS))) {
+      spec <- SBERT_STATE_OUTCOME_SPECS[i, ]
+      outcome_id <- spec$outcome_id[[1]]
+      outcome_var <- spec$outcome_var[[1]]
+      reference_length_var <- spec$reference_length_var[[1]]
+      include_comment_level <- spec$include_comment_level[[1]]
+
+      model_id <- make_safe_model_id(
+        "cumulative_def1_sentencebert_state_only",
+        window_value,
+        outcome_id
+      )
+
+      d_model <- prepare_sbert_state_only_data(d_window, spec)
+
+      present_states <- unique(as.character(d_model$conversation_state))
+      missing_states <- setdiff(CONVERSATION_STATE_LEVELS, present_states)
+
+      if (nrow(d_model) < MIN_MIXED_MODEL_ROWS ||
+          length(missing_states) > 0) {
+        message_ts(
+          "Skipping SentenceBERT state-only model: ", model_id,
+          " | rows=", scales::comma(nrow(d_model)),
+          " | missing states=", paste(missing_states, collapse = ", ")
+        )
+        next
+      }
+
+      f <- make_sbert_state_only_formula(
+        outcome_var = outcome_var,
+        include_comment_level = include_comment_level,
+        reference_length_var = reference_length_var
+      )
+
+      n_complete_pairs <- count_complete_outcome_pairs(d_model)
+
+      sbert_state_formula_audit[[model_id]] <- tibble(
+        model_id = model_id,
+        model_family = "cumulative_def1_sentencebert_state_only",
+        analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+        analysis_definition = SBERT_ANALYSIS_DEFINITION,
+        comparison_implementation = SBERT_COMPARISON_IMPLEMENTATION,
+        multi_definition = SBERT_MULTI_DEFINITION,
+        window_label = window_value,
+        window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+        parameterization_id = "conversation_state_only",
+        outcome_id = outcome_id,
+        outcome_var = outcome_var,
+        family = "gaussian",
+        restricted_to_nested_anchor_comments =
+          isTRUE(spec$require_child_comment[[1]]),
+        include_comment_level = include_comment_level,
+        include_focal_comment_length_control = TRUE,
+        include_reference_text_length_control = TRUE,
+        reference_text_length_control = spec$reference_length_control[[1]],
+        include_post_controls = TRUE,
+        estimator = "mixed_random_intercept",
+        formula = paste(deparse(f), collapse = " ")
+      )
+
+      model <- load_or_fit_model(
+        model_id,
+        function() fit_mixed_safe(
+          formula = f,
+          data = d_model,
+          family = "gaussian",
+          model_id = model_id
+        )
+      )
+
+      sbert_state_tidy[[model_id]] <- format_mixed_tidy(
+        model,
+        model_id,
+        family = "gaussian"
+      ) |>
+        mutate(
+          model_family = "cumulative_def1_sentencebert_state_only",
+          analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+          analysis_definition = SBERT_ANALYSIS_DEFINITION,
+          comparison_implementation = SBERT_COMPARISON_IMPLEMENTATION,
+          multi_definition = SBERT_MULTI_DEFINITION,
+          window_label = window_value,
+          window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+          parameterization_id = "conversation_state_only",
+          outcome_id = outcome_id,
+          outcome_var = outcome_var,
+          n_model_rows = nrow(d_model),
+          n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+          n_complete_outcome_pairs = n_complete_pairs,
+          n_model_authors = n_distinct(d_model$author),
+          n_model_targets = n_distinct(d_model$target_subreddit),
+          .after = "model_id"
+        )
+
+      sbert_state_glance[[model_id]] <- glance_model(
+        model,
+        model_id,
+        family = "gaussian",
+        estimator = "mixed_random_intercept"
+      ) |>
+        mutate(
+          model_family = "cumulative_def1_sentencebert_state_only",
+          analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+          analysis_definition = SBERT_ANALYSIS_DEFINITION,
+          comparison_implementation = SBERT_COMPARISON_IMPLEMENTATION,
+          multi_definition = SBERT_MULTI_DEFINITION,
+          window_label = window_value,
+          window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+          parameterization_id = "conversation_state_only",
+          outcome_id = outcome_id,
+          outcome_var = outcome_var,
+          n_model_rows = nrow(d_model),
+          n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+          n_complete_outcome_pairs = n_complete_pairs,
+          n_model_authors = n_distinct(d_model$author),
+          n_model_targets = n_distinct(d_model$target_subreddit),
+          .after = "model_id"
+        )
+
+      sbert_state_contrasts[[model_id]] <- extract_conversation_state_contrasts(
+        model,
+        model_id,
+        outcome_id,
+        family = "gaussian"
+      ) |>
+        mutate(
+          model_family = "cumulative_def1_sentencebert_state_only",
+          analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+          analysis_definition = SBERT_ANALYSIS_DEFINITION,
+          comparison_implementation = SBERT_COMPARISON_IMPLEMENTATION,
+          multi_definition = SBERT_MULTI_DEFINITION,
+          window_label = window_value,
+          window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+          parameterization_id = "conversation_state_only",
+          n_model_rows = nrow(d_model),
+          n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+          n_complete_outcome_pairs = n_complete_pairs,
+          .after = "model_id"
+        )
+
+      sbert_state_emmeans[[model_id]] <- extract_switching_emmeans(
+        model,
+        model_id,
+        outcome_id,
+        family = "gaussian",
+        contrast_family = "conversation_state"
+      ) |>
+        mutate(
+          model_family = "cumulative_def1_sentencebert_state_only",
+          analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+          analysis_definition = SBERT_ANALYSIS_DEFINITION,
+          comparison_implementation = SBERT_COMPARISON_IMPLEMENTATION,
+          multi_definition = SBERT_MULTI_DEFINITION,
+          window_label = window_value,
+          window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+          parameterization_id = "conversation_state_only",
+          n_model_rows = nrow(d_model),
+          n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+          n_complete_outcome_pairs = n_complete_pairs,
+          .after = "model_id"
+        )
+
+      rm(model, d_model)
+      gc()
+    }
+  }
+}
+
+sbert_state_tidy_df <- bind_rows(sbert_state_tidy)
+sbert_state_glance_df <- bind_rows(sbert_state_glance)
+sbert_state_contrasts_df <- bind_rows(sbert_state_contrasts)
+sbert_state_emmeans_df <- bind_rows(sbert_state_emmeans)
+sbert_state_formula_audit_df <- bind_rows(sbert_state_formula_audit)
+
+write_csv_safe(
+  sbert_state_tidy_df,
+  "cumulative_def1_sentencebert_state_only_models_tidy.csv"
+)
+write_csv_safe(
+  sbert_state_glance_df,
+  "cumulative_def1_sentencebert_state_only_models_glance.csv"
+)
+write_csv_safe(
+  sbert_state_contrasts_df,
+  "cumulative_def1_sentencebert_state_only_contrasts.csv"
+)
+write_csv_safe(
+  sbert_state_emmeans_df,
+  "cumulative_def1_sentencebert_state_only_emmeans.csv"
+)
+write_csv_safe(
+  sbert_state_formula_audit_df,
+  "cumulative_def1_sentencebert_state_only_formula_audit.csv",
+  AUDIT_DIR
+)
+
+write_csv_safe(
+  sbert_state_contrasts_df |>
+    filter(contrast_type == "state_multi_minus_single") |>
+    arrange(outcome_id, window_minutes, contrast),
+  "cumulative_def1_sentencebert_state_only_multi_minus_single_contrasts.csv"
+)
+
+
+# ============================================================
+# 11c. Cumulative Def 1 OpenAI toxicity state-only mixed models
+# ============================================================
+#
+# Toxicity is a binary current-comment outcome from the completed OpenAI Batch
+# annotation. The model mirrors the established state-only architecture for
+# other binary outcomes: conversation state, comment-level and length controls,
+# focal-post engagement controls, and random intercepts for author and the
+# sampled pair. Unscored placeholders and failed annotations are omitted rather
+# than interpreted as non-toxic.
+# ============================================================
+
+TOXICITY_STATE_OUTCOME_ID <- "openai_toxicity_binary"
+TOXICITY_STATE_OUTCOME_VAR <- "toxicity_binary"
+TOXICITY_STATE_SCORE_STATUS <- "completed"
+
+make_toxicity_state_only_formula <- function() {
+  as.formula(
+    paste(
+      TOXICITY_STATE_OUTCOME_VAR,
+      "~ conversation_state + comment_level + comment_length_log_z +",
+      "post_score_log_z + post_num_comments_log_z +",
+      "(1 | author) + (1 | sampled_pair_id_global)"
+    )
+  )
+}
+
+prepare_toxicity_state_only_data <- function(data) {
+  required_cols <- c(
+    TOXICITY_STATE_OUTCOME_VAR,
+    "toxicity_annotation_status",
+    "conversation_state",
+    "comment_level",
+    "comment_length_log_z",
+    "post_score_log_z",
+    "post_num_comments_log_z",
+    "author",
+    "sampled_pair_id_global"
+  )
+
+  data |>
+    filter(
+      analysis_definition == TOXICITY_ANALYSIS_DEFINITION,
+      toxicity_annotation_status == TOXICITY_STATE_SCORE_STATUS,
+      .data[[TOXICITY_STATE_OUTCOME_VAR]] %in% c(0, 1)
+    ) |>
+    filter_nonmissing(required_cols) |>
+    droplevels()
+}
+
+toxicity_state_tidy <- list()
+toxicity_state_glance <- list()
+toxicity_state_contrasts <- list()
+toxicity_state_emmeans <- list()
+toxicity_state_formula_audit <- list()
+
+if (RUN_CUMULATIVE_DEF1_TOXICITY_STATE_MODELS) {
+  for (window_value in WINDOW_LABEL_LEVELS) {
+    d_window <- model_df |>
+      filter(
+        analysis_definition == TOXICITY_ANALYSIS_DEFINITION,
+        window_label == window_value
+      ) |>
+      droplevels()
+
+    if (nrow(d_window) == 0) next
+
+    model_id <- make_safe_model_id(
+      "cumulative_def1_openai_toxicity_state_only",
+      window_value,
+      TOXICITY_STATE_OUTCOME_ID
+    )
+
+    d_model <- prepare_toxicity_state_only_data(d_window)
+
+    present_states <- unique(as.character(d_model$conversation_state))
+    missing_states <- setdiff(CONVERSATION_STATE_LEVELS, present_states)
+    state_outcome_counts <- d_model |>
+      group_by(conversation_state) |>
+      summarise(
+        n_rows = n(),
+        n_toxic = sum(toxicity_binary == 1),
+        n_not_toxic = sum(toxicity_binary == 0),
+        .groups = "drop"
+      )
+
+    if (nrow(d_model) < MIN_MIXED_MODEL_ROWS || length(missing_states) > 0) {
+      message_ts(
+        "Skipping OpenAI toxicity state-only model: ", model_id,
+        " | rows=", scales::comma(nrow(d_model)),
+        " | missing states=", paste(missing_states, collapse = ", ")
+      )
+      next
+    }
+
+    if (any(state_outcome_counts$n_toxic == 0L) ||
+        any(state_outcome_counts$n_not_toxic == 0L)) {
+      message_ts(
+        "WARNING: one or more conversation states have no toxic or no non-toxic ",
+        "annotations in ", model_id,
+        ". Fitting may be unstable; inspect the readiness audit."
+      )
+    }
+
+    f <- make_toxicity_state_only_formula()
+    n_complete_pairs <- count_complete_outcome_pairs(d_model)
+
+    toxicity_state_formula_audit[[model_id]] <- tibble(
+      model_id = model_id,
+      model_family = "cumulative_def1_openai_toxicity_state_only",
+      analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+      analysis_definition = TOXICITY_ANALYSIS_DEFINITION,
+      comparison_implementation = TOXICITY_COMPARISON_IMPLEMENTATION,
+      multi_definition = TOXICITY_MULTI_DEFINITION,
+      window_label = window_value,
+      window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+      parameterization_id = "conversation_state_only",
+      outcome_id = TOXICITY_STATE_OUTCOME_ID,
+      outcome_var = TOXICITY_STATE_OUTCOME_VAR,
+      family = "binomial",
+      toxicity_model_label = unique(na.omit(d_model$toxicity_model_label))[1],
+      toxicity_prompt_version = unique(na.omit(d_model$toxicity_prompt_version))[1],
+      toxicity_response_schema_version =
+        unique(na.omit(d_model$toxicity_response_schema_version))[1],
+      include_comment_level = TRUE,
+      include_focal_comment_length_control = TRUE,
+      include_post_controls = TRUE,
+      estimator = ifelse(
+        USE_GLMMTMB_FOR_BINOMIAL,
+        "glmmTMB_binomial_random_intercept",
+        "glmer_binomial_random_intercept"
+      ),
+      formula = paste(deparse(f), collapse = " ")
+    )
+
+    model <- load_or_fit_model(
+      model_id,
+      function() fit_mixed_safe(
+        formula = f,
+        data = d_model,
+        family = "binomial",
+        model_id = model_id
+      )
+    )
+
+    toxicity_state_tidy[[model_id]] <- format_mixed_tidy(
+      model,
+      model_id,
+      family = "binomial"
+    ) |>
+      mutate(
+        model_family = "cumulative_def1_openai_toxicity_state_only",
+        analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+        analysis_definition = TOXICITY_ANALYSIS_DEFINITION,
+        comparison_implementation = TOXICITY_COMPARISON_IMPLEMENTATION,
+        multi_definition = TOXICITY_MULTI_DEFINITION,
+        window_label = window_value,
+        window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+        parameterization_id = "conversation_state_only",
+        outcome_id = TOXICITY_STATE_OUTCOME_ID,
+        outcome_var = TOXICITY_STATE_OUTCOME_VAR,
+        n_model_rows = nrow(d_model),
+        n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+        n_complete_outcome_pairs = n_complete_pairs,
+        n_model_authors = n_distinct(d_model$author),
+        n_model_targets = n_distinct(d_model$target_subreddit),
+        n_toxic = sum(d_model$toxicity_binary == 1),
+        n_not_toxic = sum(d_model$toxicity_binary == 0),
+        .after = "model_id"
+      )
+
+    toxicity_state_glance[[model_id]] <- glance_model(
+      model,
+      model_id,
+      family = "binomial",
+      estimator = ifelse(
+        USE_GLMMTMB_FOR_BINOMIAL,
+        "glmmTMB_binomial_random_intercept",
+        "glmer_binomial_random_intercept"
+      )
+    ) |>
+      mutate(
+        model_family = "cumulative_def1_openai_toxicity_state_only",
+        analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+        analysis_definition = TOXICITY_ANALYSIS_DEFINITION,
+        comparison_implementation = TOXICITY_COMPARISON_IMPLEMENTATION,
+        multi_definition = TOXICITY_MULTI_DEFINITION,
+        window_label = window_value,
+        window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+        parameterization_id = "conversation_state_only",
+        outcome_id = TOXICITY_STATE_OUTCOME_ID,
+        outcome_var = TOXICITY_STATE_OUTCOME_VAR,
+        n_model_rows = nrow(d_model),
+        n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+        n_complete_outcome_pairs = n_complete_pairs,
+        n_model_authors = n_distinct(d_model$author),
+        n_model_targets = n_distinct(d_model$target_subreddit),
+        n_toxic = sum(d_model$toxicity_binary == 1),
+        n_not_toxic = sum(d_model$toxicity_binary == 0),
+        .after = "model_id"
+      )
+
+    toxicity_state_contrasts[[model_id]] <- extract_conversation_state_contrasts(
+      model,
+      model_id,
+      TOXICITY_STATE_OUTCOME_ID,
+      family = "binomial"
+    ) |>
+      mutate(
+        model_family = "cumulative_def1_openai_toxicity_state_only",
+        analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+        analysis_definition = TOXICITY_ANALYSIS_DEFINITION,
+        comparison_implementation = TOXICITY_COMPARISON_IMPLEMENTATION,
+        multi_definition = TOXICITY_MULTI_DEFINITION,
+        window_label = window_value,
+        window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+        parameterization_id = "conversation_state_only",
+        n_model_rows = nrow(d_model),
+        n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+        n_complete_outcome_pairs = n_complete_pairs,
+        n_toxic = sum(d_model$toxicity_binary == 1),
+        n_not_toxic = sum(d_model$toxicity_binary == 0),
+        .after = "model_id"
+      )
+
+    toxicity_state_emmeans[[model_id]] <- extract_switching_emmeans(
+      model,
+      model_id,
+      TOXICITY_STATE_OUTCOME_ID,
+      family = "binomial",
+      contrast_family = "conversation_state"
+    ) |>
+      mutate(
+        model_family = "cumulative_def1_openai_toxicity_state_only",
+        analysis_sample_type = ANALYSIS_SAMPLE_TYPE,
+        analysis_definition = TOXICITY_ANALYSIS_DEFINITION,
+        comparison_implementation = TOXICITY_COMPARISON_IMPLEMENTATION,
+        multi_definition = TOXICITY_MULTI_DEFINITION,
+        window_label = window_value,
+        window_minutes = as.integer(unique(d_model$window_minutes)[1]),
+        parameterization_id = "conversation_state_only",
+        n_model_rows = nrow(d_model),
+        n_model_pairs = n_distinct(d_model$sampled_pair_id_global),
+        n_complete_outcome_pairs = n_complete_pairs,
+        n_toxic = sum(d_model$toxicity_binary == 1),
+        n_not_toxic = sum(d_model$toxicity_binary == 0),
+        .after = "model_id"
+      )
+
+    rm(model, d_model)
+    gc()
+  }
+}
+
+toxicity_state_tidy_df <- bind_rows(toxicity_state_tidy)
+toxicity_state_glance_df <- bind_rows(toxicity_state_glance)
+toxicity_state_contrasts_df <- bind_rows(toxicity_state_contrasts)
+toxicity_state_emmeans_df <- bind_rows(toxicity_state_emmeans)
+toxicity_state_formula_audit_df <- bind_rows(toxicity_state_formula_audit)
+
+write_csv_safe(
+  toxicity_state_tidy_df,
+  "cumulative_def1_openai_toxicity_state_only_models_tidy.csv"
+)
+write_csv_safe(
+  toxicity_state_glance_df,
+  "cumulative_def1_openai_toxicity_state_only_models_glance.csv"
+)
+write_csv_safe(
+  toxicity_state_contrasts_df,
+  "cumulative_def1_openai_toxicity_state_only_contrasts.csv"
+)
+write_csv_safe(
+  toxicity_state_emmeans_df,
+  "cumulative_def1_openai_toxicity_state_only_emmeans.csv"
+)
+write_csv_safe(
+  toxicity_state_formula_audit_df,
+  "cumulative_def1_openai_toxicity_state_only_formula_audit.csv",
+  AUDIT_DIR
+)
+
+write_csv_safe(
+  toxicity_state_contrasts_df |>
+    filter(contrast_type == "state_multi_minus_single") |>
+    arrange(outcome_id, window_minutes, contrast),
+  "cumulative_def1_openai_toxicity_state_only_multi_minus_single_contrasts.csv"
+)
+
+
+# ============================================================
 # 12. Output index
 # ============================================================
 
@@ -1832,6 +2953,22 @@ output_index <- tibble(
     "prior_feedback_predicts_current_quality_glance.csv",
     "prior_feedback_model_comparison_aic_bic.csv",
     "prior_feedback_model_winners_aic_bic.csv",
+    "sentencebert_relevance_two_dv_scores_cumulative_def1.parquet",
+    "cumulative_def1_sentencebert_state_only_models_tidy.csv",
+    "cumulative_def1_sentencebert_state_only_models_glance.csv",
+    "cumulative_def1_sentencebert_state_only_contrasts.csv",
+    "cumulative_def1_sentencebert_state_only_emmeans.csv",
+    "cumulative_def1_sentencebert_state_only_multi_minus_single_contrasts.csv",
+    "design_audit/cumulative_def1_sentencebert_state_only_readiness_audit.csv",
+    "design_audit/cumulative_def1_sentencebert_state_only_formula_audit.csv",
+    "openai_toxicity_scored_anchor_roles_cumulative_def1.parquet",
+    "cumulative_def1_openai_toxicity_state_only_models_tidy.csv",
+    "cumulative_def1_openai_toxicity_state_only_models_glance.csv",
+    "cumulative_def1_openai_toxicity_state_only_contrasts.csv",
+    "cumulative_def1_openai_toxicity_state_only_emmeans.csv",
+    "cumulative_def1_openai_toxicity_state_only_multi_minus_single_contrasts.csv",
+    "design_audit/cumulative_def1_openai_toxicity_state_only_readiness_audit.csv",
+    "design_audit/cumulative_def1_openai_toxicity_state_only_formula_audit.csv",
     "design_audit/switching_formula_audit.csv",
     "design_audit/matched_pair_switching_formula_audit.csv",
     "design_audit/pooled_matched_pair_switching_formula_audit.csv",
@@ -1855,4 +2992,11 @@ message_ts("Formal implementation contrast: ", file.path(
   OUT_DIR,
   "implementation_difference_in_switching_effects.csv"
 ))
-
+message_ts("Cumulative Def 1 SentenceBERT state-only contrasts: ", file.path(
+  OUT_DIR,
+  "cumulative_def1_sentencebert_state_only_multi_minus_single_contrasts.csv"
+))
+message_ts("Cumulative Def 1 OpenAI toxicity state-only contrasts: ", file.path(
+  OUT_DIR,
+  "cumulative_def1_openai_toxicity_state_only_multi_minus_single_contrasts.csv"
+))
