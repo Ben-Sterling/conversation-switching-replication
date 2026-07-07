@@ -101,6 +101,12 @@ TEMPLATES: tuple[TemplateSpec, ...] = (
         "008_build_one_hour_destination_outcome.sql",
         "Build one-hour focal-thread versus elsewhere destination outcome.",
     ),
+    TemplateSpec(
+        "009",
+        "009_build_cumulative_def1_prior_subreddit_score_reference.sql.template",
+        "009_build_cumulative_def1_prior_subreddit_score_reference.sql",
+        "Build prior-subreddit score benchmark categories for cumulative Def. 1 feedback models.",
+    ),
 )
 
 

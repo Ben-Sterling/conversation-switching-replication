@@ -84,6 +84,19 @@ PRIMARY_SAMPLE <- Sys.getenv(
 MIN_MODEL_ROWS <- 500L
 RUN_PRIOR_QUALITY_SENSITIVITY <- TRUE
 
+
+# Additional prior-feedback benchmarks. These are separate from the
+# author-by-prior-subreddit relative-feedback estimand above.
+#
+# 1. Raw reception: prior score < 1, = 1, or > 1.
+# 2. Subreddit-relative reception: at least one raw-score SD below/above the
+#    observed mean score in the designated prior subreddit.
+# 3. Subreddit-score extremes: among the lowest 1,000, middle, or highest
+#    1,000 observed scored comments in the designated prior subreddit.
+RUN_RAW_PRIOR_SCORE_CATEGORY_MODELS <- TRUE
+RUN_SUBREDDIT_SD_PRIOR_SCORE_CATEGORY_MODELS <- TRUE
+RUN_SUBREDDIT_EXTREME_1000_PRIOR_SCORE_CATEGORY_MODELS <- TRUE
+
 FEATURE_TABLE <- glue::glue(
   "{PROJECT_ID}.{DATASET_ID}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_{RUN_ID}"
 )
@@ -106,6 +119,13 @@ ONE_HOUR_OUTCOME_TABLE <- Sys.getenv(
   "CS_ONE_HOUR_OUTCOME_TABLE",
   unset = glue::glue(
     "{PROJECT_ID}.{DATASET_ID}.expanded_cumulative_def1_focal_vs_elsewhere_one_hour_outcome_{RUN_ID}"
+  )
+)
+
+SUBREDDIT_SCORE_REFERENCE_TABLE <- Sys.getenv(
+  "CS_PRIOR_FEEDBACK_SUBREDDIT_SCORE_REFERENCE_TABLE",
+  unset = glue::glue(
+    "{PROJECT_ID}.{DATASET_ID}.expanded_cumulative_def1_prior_subreddit_score_reference_{RUN_ID}"
   )
 )
 
@@ -134,6 +154,22 @@ RELATIVE_BIN_LEVELS <- c(
 BASELINE_SAMPLE_LEVELS <- c(
   "any_author_subreddit_history",
   "reliable_author_subreddit_history"
+)
+
+RAW_PRIOR_SCORE_BIN_LEVELS <- c(
+  "score_equal_1",
+  "score_below_1",
+  "score_above_1"
+)
+SUBREDDIT_SD_SCORE_BIN_LEVELS <- c(
+  "within_one_sd_of_subreddit_mean",
+  "one_sd_below_subreddit_mean",
+  "one_sd_above_subreddit_mean"
+)
+SUBREDDIT_EXTREME_1000_BIN_LEVELS <- c(
+  "middle_score",
+  "lowest_1000_in_subreddit",
+  "highest_1000_in_subreddit"
 )
 
 message_ts <- function(...) {
@@ -439,6 +475,62 @@ extract_relative_bin_contrasts <- function(
     )
 }
 
+
+
+extract_benchmark_bin_contrasts <- function(
+  model,
+  model_id,
+  feedback_family,
+  outcome_id,
+  outcome_label,
+  family,
+  n_model_rows,
+  n_authors,
+  n_prior_subreddits,
+  lower_contrast_label,
+  upper_contrast_label
+) {
+  emm <- tryCatch(
+    emmeans::emmeans(
+      model,
+      ~ feedback_bin | window_factor,
+      weights = "proportional"
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(emm)) return(tibble())
+
+  contrasts <- tryCatch(
+    emmeans::contrast(
+      emm,
+      method = stats::setNames(
+        list(c(-1, 1, 0), c(-1, 0, 1)),
+        c(lower_contrast_label, upper_contrast_label)
+      ),
+      by = "window_factor",
+      adjust = "none"
+    ) |>
+      summary(infer = c(TRUE, TRUE)) |>
+      as_tibble(),
+    error = function(e) tibble()
+  )
+
+  if (nrow(contrasts) == 0) return(contrasts)
+
+  contrasts |>
+    mutate(
+      model_id = model_id,
+      feedback_family = feedback_family,
+      outcome_id = outcome_id,
+      outcome_label = outcome_label,
+      family = family,
+      n_model_rows = n_model_rows,
+      n_authors = n_authors,
+      n_prior_subreddits = n_prior_subreddits,
+      .before = 1
+    )
+}
+
 extract_continuous_trends <- function(
   model,
   model_id,
@@ -549,6 +641,19 @@ source_results <- list(
   )
 )
 
+if (RUN_SUBREDDIT_EXTREME_1000_PRIOR_SCORE_CATEGORY_MODELS) {
+  source_results$subreddit_score_reference <- safe_download(
+    "prior-subreddit score-reference features",
+    SUBREDDIT_SCORE_REFERENCE_TABLE,
+    glue::glue(
+      "WHERE comparison_implementation = '{COMPARISON_IMPLEMENTATION}' ",
+      "AND multi_definition = '{MULTI_DEFINITION}'"
+    ),
+    required = TRUE
+  )
+}
+
+
 source_audit <- bind_rows(purrr::map(source_results, "audit"))
 write_csv_if_nonempty(
   source_audit,
@@ -579,6 +684,28 @@ for (source_name in setdiff(names(source_results), "feedback")) {
       ),
       suffix = c("", paste0("_", source_name))
     )
+}
+
+
+if (RUN_SUBREDDIT_EXTREME_1000_PRIOR_SCORE_CATEGORY_MODELS) {
+  if (!"prior_score_subreddit_reference_found" %in% names(feedback_df)) {
+    stop(
+      "The prior-subreddit score-reference table did not provide ",
+      "prior_score_subreddit_reference_found."
+    )
+  }
+
+  n_missing_subreddit_score_reference <- sum(
+    !as.logical(feedback_df$prior_score_subreddit_reference_found),
+    na.rm = TRUE
+  )
+
+  if (n_missing_subreddit_score_reference > 0) {
+    stop(
+      "Some prior-feedback rows did not join to a scored prior-subreddit ",
+      "reference row: ", n_missing_subreddit_score_reference
+    )
+  }
 }
 
 model_df <- feedback_df |>
@@ -618,6 +745,29 @@ model_df$prior_comment_length <- as_numeric_column(
   model_df,
   c("prior_comment_length", "prior_length")
 )
+
+model_df$prior_comment_score <- as_numeric_column(
+  model_df,
+  c("prior_comment_score")
+)
+model_df$prior_score_subreddit_z <- as_numeric_column(
+  model_df,
+  c("prior_score_subreddit_z")
+)
+model_df$prior_score_subreddit_extreme_1000_bin <- as_character_column(
+  model_df,
+  c("prior_score_subreddit_extreme_1000_bin")
+)
+model_df$has_prior_score_subreddit_extreme_1000_reference <- as_logical_column(
+  model_df,
+  c("has_prior_score_subreddit_extreme_1000_reference")
+)
+model_df$prior_score_subreddit_reference_found <- as_logical_column(
+  model_df,
+  c("prior_score_subreddit_reference_found")
+)
+model_df$prior_subreddit <- as.character(model_df$prior_subreddit)
+
 model_df$prior_connective_language_prob <- as_numeric_column(
   model_df,
   c("prior_connective_language_prob")
@@ -736,6 +886,28 @@ model_df <- model_df |>
     prior_score_author_subreddit_z_relative_bin = factor(
       as.character(prior_score_author_subreddit_z_relative_bin),
       levels = RELATIVE_BIN_LEVELS
+    ),
+    prior_score_raw_default_bin = factor(
+      case_when(
+        is.na(prior_comment_score) ~ NA_character_,
+        prior_comment_score < 1 ~ "score_below_1",
+        prior_comment_score == 1 ~ "score_equal_1",
+        prior_comment_score > 1 ~ "score_above_1"
+      ),
+      levels = RAW_PRIOR_SCORE_BIN_LEVELS
+    ),
+    prior_score_subreddit_sd_bin = factor(
+      case_when(
+        is.na(prior_score_subreddit_z) ~ NA_character_,
+        prior_score_subreddit_z <= -1 ~ "one_sd_below_subreddit_mean",
+        prior_score_subreddit_z >= 1 ~ "one_sd_above_subreddit_mean",
+        TRUE ~ "within_one_sd_of_subreddit_mean"
+      ),
+      levels = SUBREDDIT_SD_SCORE_BIN_LEVELS
+    ),
+    prior_score_subreddit_extreme_1000_bin = factor(
+      as.character(prior_score_subreddit_extreme_1000_bin),
+      levels = SUBREDDIT_EXTREME_1000_BIN_LEVELS
     )
   )
 
@@ -816,6 +988,50 @@ make_formula <- function(
       outcome_var,
       "~",
       paste(c(terms, "(1 | author)"), collapse = " + ")
+    )
+  )
+}
+
+
+
+make_subreddit_benchmark_formula <- function(
+  outcome_var,
+  include_length_control,
+  include_comment_level,
+  include_prior_quality,
+  available_prior_quality_controls
+) {
+  terms <- c(
+    "feedback_bin * window_factor",
+    "conversation_state"
+  )
+
+  if (include_comment_level) {
+    terms <- c(terms, "comment_level")
+  }
+
+  if (include_length_control) {
+    terms <- c(terms, "comment_length_log_z")
+  }
+
+  terms <- c(
+    terms,
+    "post_score_log_z",
+    "post_num_comments_log_z"
+  )
+
+  if (include_prior_quality) {
+    terms <- c(terms, available_prior_quality_controls)
+  }
+
+  stats::as.formula(
+    paste(
+      outcome_var,
+      "~",
+      paste(
+        c(terms, "(1 | author)", "(1 | prior_subreddit)"),
+        collapse = " + "
+      )
     )
   )
 }
@@ -1082,6 +1298,367 @@ for (baseline_sample in names(feedback_samples)) {
   }
 }
 
+
+
+# ============================================================
+# Additional prior-feedback benchmark models
+#
+# These are deliberately separate from the author-by-prior-subreddit
+# relative-feedback models above. They classify the designated prior comment
+# by (1) its raw Reddit score, (2) its raw-score position relative to the
+# observed score distribution in its prior subreddit, or (3) its deterministic
+# position among the 1,000 lowest/highest observed scored comments in that
+# prior subreddit.
+#
+# Unlike author-relative models, these specifications do not condition on the
+# author having earlier in-subreddit history. They include random intercepts
+# for both author and prior subreddit.
+# ============================================================
+
+benchmark_tidy <- list()
+benchmark_glance <- list()
+benchmark_contrasts <- list()
+benchmark_formula_audit <- list()
+benchmark_readiness <- list()
+benchmark_counter <- 0L
+
+benchmark_specs <- tribble(
+  ~feedback_family, ~run_model, ~bin_column, ~reference_level,
+  ~lower_level, ~upper_level, ~lower_contrast_label, ~upper_contrast_label,
+  "raw_prior_score_default",
+  RUN_RAW_PRIOR_SCORE_CATEGORY_MODELS,
+  "prior_score_raw_default_bin",
+  "score_equal_1",
+  "score_below_1",
+  "score_above_1",
+  "below_1_minus_score_equal_1",
+  "above_1_minus_score_equal_1",
+
+  "prior_score_relative_to_subreddit_mean_sd",
+  RUN_SUBREDDIT_SD_PRIOR_SCORE_CATEGORY_MODELS,
+  "prior_score_subreddit_sd_bin",
+  "within_one_sd_of_subreddit_mean",
+  "one_sd_below_subreddit_mean",
+  "one_sd_above_subreddit_mean",
+  "one_sd_below_subreddit_mean_minus_within_one_sd",
+  "one_sd_above_subreddit_mean_minus_within_one_sd",
+
+  "prior_score_subreddit_extreme_1000",
+  RUN_SUBREDDIT_EXTREME_1000_PRIOR_SCORE_CATEGORY_MODELS,
+  "prior_score_subreddit_extreme_1000_bin",
+  "middle_score",
+  "lowest_1000_in_subreddit",
+  "highest_1000_in_subreddit",
+  "lowest_1000_minus_middle_score",
+  "highest_1000_minus_middle_score"
+)
+
+benchmark_model_specs <- tribble(
+  ~parameterization_id, ~include_prior_quality,
+  "benchmark_bin_x_time", FALSE,
+  "benchmark_bin_x_time_plus_prior_quality", TRUE
+)
+
+for (b_i in seq_len(nrow(benchmark_specs))) {
+  benchmark_spec <- benchmark_specs[b_i, ]
+
+  if (!isTRUE(benchmark_spec$run_model[[1]])) next
+
+  bin_column <- benchmark_spec$bin_column[[1]]
+
+  if (!bin_column %in% names(model_df)) {
+    stop(
+      "Benchmark predictor is unavailable in model_df: ", bin_column,
+      "."
+    )
+  }
+
+  base_benchmark_data <- model_df |>
+    filter(
+      !is.na(.data[[bin_column]]),
+      !is.na(prior_subreddit),
+      nzchar(prior_subreddit)
+    ) |>
+    mutate(
+      feedback_bin = factor(
+        as.character(.data[[bin_column]]),
+        levels = c(
+          benchmark_spec$reference_level[[1]],
+          benchmark_spec$lower_level[[1]],
+          benchmark_spec$upper_level[[1]]
+        )
+      )
+    ) |>
+    filter(!is.na(feedback_bin))
+
+  for (i in seq_len(nrow(outcome_specs))) {
+    spec <- outcome_specs[i, ]
+    outcome_var <- spec$outcome_var[[1]]
+    outcome_id <- spec$outcome_id[[1]]
+    family <- spec$family[[1]]
+    outcome_label <- spec$outcome_label[[1]]
+
+    d_outcome <- base_benchmark_data
+
+    if (spec$condition[[1]] == "nested_only") {
+      d_outcome <- d_outcome |>
+        filter(comment_level == "child_comment")
+    }
+
+    if (spec$condition[[1]] == "active_one_hour") {
+      d_outcome <- d_outcome |>
+        filter(commented_anywhere_within_one_hour %in% TRUE)
+    }
+
+    if (nzchar(spec$status_var[[1]])) {
+      status_column <- spec$status_var[[1]]
+      status_value <- spec$status_value[[1]]
+      d_outcome <- d_outcome |>
+        filter(.data[[status_column]] == status_value)
+    }
+
+    d_outcome <- d_outcome |>
+      filter(!is.na(.data[[outcome_var]]))
+
+    if (family == "binomial") {
+      d_outcome <- d_outcome |>
+        filter(.data[[outcome_var]] %in% c(0, 1))
+    }
+
+    benchmark_readiness[[length(benchmark_readiness) + 1L]] <- tibble(
+      feedback_family = benchmark_spec$feedback_family[[1]],
+      outcome_id = outcome_id,
+      outcome_label = outcome_label,
+      family = family,
+      n_rows_after_outcome_filter = nrow(d_outcome),
+      n_authors_after_outcome_filter = n_distinct(d_outcome$author),
+      n_prior_subreddits_after_outcome_filter =
+        n_distinct(d_outcome$prior_subreddit),
+      n_reference = sum(
+        d_outcome$feedback_bin == benchmark_spec$reference_level[[1]],
+        na.rm = TRUE
+      ),
+      n_lower = sum(
+        d_outcome$feedback_bin == benchmark_spec$lower_level[[1]],
+        na.rm = TRUE
+      ),
+      n_upper = sum(
+        d_outcome$feedback_bin == benchmark_spec$upper_level[[1]],
+        na.rm = TRUE
+      ),
+      n_outcome_one = if (family == "binomial") {
+        sum(d_outcome[[outcome_var]] == 1, na.rm = TRUE)
+      } else {
+        NA_integer_
+      },
+      n_outcome_zero = if (family == "binomial") {
+        sum(d_outcome[[outcome_var]] == 0, na.rm = TRUE)
+      } else {
+        NA_integer_
+      }
+    )
+
+    if (nrow(d_outcome) < MIN_MODEL_ROWS) {
+      message_ts(
+        "Skipping sparse benchmark outcome: ",
+        benchmark_spec$feedback_family[[1]],
+        " | ",
+        outcome_id
+      )
+      next
+    }
+
+    for (j in seq_len(nrow(benchmark_model_specs))) {
+      model_spec <- benchmark_model_specs[j, ]
+      d_model <- d_outcome
+
+      prior_quality_controls <- c(
+        "prior_comment_length_log_z",
+        "prior_connective_language_prob",
+        "prior_lag_minutes"
+      )
+      prior_quality_controls <- prior_quality_controls[
+        prior_quality_controls %in% names(d_model) &
+          vapply(
+            prior_quality_controls,
+            function(column) any(!is.na(d_model[[column]])),
+            logical(1)
+          )
+      ]
+
+      required_columns <- c(
+        outcome_var,
+        "feedback_bin",
+        "window_factor",
+        "conversation_state",
+        "prior_subreddit",
+        "post_score_log_z",
+        "post_num_comments_log_z",
+        "author"
+      )
+
+      include_comment_level <- spec$condition[[1]] != "nested_only"
+      if (include_comment_level) {
+        required_columns <- c(required_columns, "comment_level")
+      }
+
+      if (spec$include_length_control[[1]]) {
+        required_columns <- c(required_columns, "comment_length_log_z")
+      }
+
+      if (model_spec$include_prior_quality[[1]]) {
+        required_columns <- c(required_columns, prior_quality_controls)
+      }
+
+      d_model <- d_model[
+        stats::complete.cases(d_model[, required_columns, drop = FALSE]),
+        ,
+        drop = FALSE
+      ]
+      d_model <- droplevels(d_model)
+
+      required_feedback_levels <- c(
+        benchmark_spec$reference_level[[1]],
+        benchmark_spec$lower_level[[1]],
+        benchmark_spec$upper_level[[1]]
+      )
+      observed_feedback_levels <- unique(as.character(d_model$feedback_bin))
+
+      if (!all(required_feedback_levels %in% observed_feedback_levels)) {
+        message_ts(
+          "Skipping benchmark model with missing feedback category: ",
+          benchmark_spec$feedback_family[[1]],
+          " | ",
+          outcome_id
+        )
+        next
+      }
+
+      if (family == "binomial" && length(unique(d_model[[outcome_var]])) < 2) {
+        message_ts(
+          "Skipping no-variation benchmark binary outcome: ",
+          benchmark_spec$feedback_family[[1]],
+          " | ",
+          outcome_id
+        )
+        next
+      }
+
+      if (nrow(d_model) < MIN_MODEL_ROWS) {
+        message_ts(
+          "Skipping sparse benchmark model: ",
+          benchmark_spec$feedback_family[[1]],
+          " | ",
+          outcome_id
+        )
+        next
+      }
+
+      formula <- make_subreddit_benchmark_formula(
+        outcome_var = outcome_var,
+        include_length_control = spec$include_length_control[[1]],
+        include_comment_level = include_comment_level,
+        include_prior_quality = model_spec$include_prior_quality[[1]],
+        available_prior_quality_controls = prior_quality_controls
+      )
+
+      model_id <- safe_id(
+        "cumulative_def1_prior_feedback_benchmark",
+        benchmark_spec$feedback_family[[1]],
+        outcome_id,
+        model_spec$parameterization_id[[1]]
+      )
+
+      model <- fit_model_safe(formula, d_model, family, model_id)
+      if (is.null(model)) next
+
+      saveRDS(model, file.path(MODEL_DIR, paste0(model_id, ".rds")))
+
+      benchmark_counter <- benchmark_counter + 1L
+
+      benchmark_tidy[[benchmark_counter]] <- tidy_model_safe(
+        model, model_id, family
+      ) |>
+        mutate(
+          feedback_family = benchmark_spec$feedback_family[[1]],
+          outcome_id = outcome_id,
+          outcome_label = outcome_label,
+          parameterization_id = model_spec$parameterization_id[[1]],
+          feedback_reference_level = benchmark_spec$reference_level[[1]],
+          feedback_lower_level = benchmark_spec$lower_level[[1]],
+          feedback_upper_level = benchmark_spec$upper_level[[1]],
+          n_model_rows = nrow(d_model),
+          n_model_authors = n_distinct(d_model$author),
+          n_model_prior_subreddits = n_distinct(d_model$prior_subreddit),
+          .after = "model_id"
+        )
+
+      benchmark_glance[[benchmark_counter]] <- glance_model_safe(
+        model, model_id, family
+      ) |>
+        mutate(
+          feedback_family = benchmark_spec$feedback_family[[1]],
+          outcome_id = outcome_id,
+          outcome_label = outcome_label,
+          parameterization_id = model_spec$parameterization_id[[1]],
+          feedback_reference_level = benchmark_spec$reference_level[[1]],
+          feedback_lower_level = benchmark_spec$lower_level[[1]],
+          feedback_upper_level = benchmark_spec$upper_level[[1]],
+          n_model_rows = nrow(d_model),
+          n_model_authors = n_distinct(d_model$author),
+          n_model_prior_subreddits = n_distinct(d_model$prior_subreddit),
+          .after = "model_id"
+        )
+
+      benchmark_formula_audit[[benchmark_counter]] <- tibble(
+        model_id = model_id,
+        feedback_family = benchmark_spec$feedback_family[[1]],
+        outcome_id = outcome_id,
+        outcome_label = outcome_label,
+        family = family,
+        parameterization_id = model_spec$parameterization_id[[1]],
+        formula = paste(deparse(formula), collapse = " "),
+        n_model_rows = nrow(d_model),
+        n_model_authors = n_distinct(d_model$author),
+        n_model_prior_subreddits = n_distinct(d_model$prior_subreddit),
+        random_effects =
+          "(1 | author) + (1 | prior_subreddit); pair random effect omitted because multi-only feedback rows have one row per sampled pair.",
+        outcome_condition = spec$condition[[1]],
+        source_status_requirement = spec$status_value[[1]],
+        prior_quality_controls = paste(prior_quality_controls, collapse = " + ")
+      )
+
+      benchmark_contrasts[[benchmark_counter]] <- extract_benchmark_bin_contrasts(
+        model = model,
+        model_id = model_id,
+        feedback_family = benchmark_spec$feedback_family[[1]],
+        outcome_id = outcome_id,
+        outcome_label = outcome_label,
+        family = family,
+        n_model_rows = nrow(d_model),
+        n_authors = n_distinct(d_model$author),
+        n_prior_subreddits = n_distinct(d_model$prior_subreddit),
+        lower_contrast_label = benchmark_spec$lower_contrast_label[[1]],
+        upper_contrast_label = benchmark_spec$upper_contrast_label[[1]]
+      ) |>
+        mutate(
+          parameterization_id = model_spec$parameterization_id[[1]],
+          .after = "model_id"
+        )
+
+      rm(model, d_model)
+      gc()
+    }
+  }
+}
+
+benchmark_tidy_df <- bind_rows(benchmark_tidy)
+benchmark_glance_df <- bind_rows(benchmark_glance)
+benchmark_contrasts_df <- bind_rows(benchmark_contrasts)
+benchmark_formula_audit_df <- bind_rows(benchmark_formula_audit)
+benchmark_readiness_df <- bind_rows(benchmark_readiness)
+
+
 model_tidy_df <- bind_rows(model_tidy)
 model_glance_df <- bind_rows(model_glance)
 relative_contrasts_df <- bind_rows(relative_contrasts)
@@ -1128,6 +1705,30 @@ write_csv_if_nonempty(
   AUDIT_DIR
 )
 
+
+write_csv_if_nonempty(
+  benchmark_tidy_df,
+  "cumulative_def1_prior_feedback_benchmark_models_tidy.csv"
+)
+write_csv_if_nonempty(
+  benchmark_glance_df,
+  "cumulative_def1_prior_feedback_benchmark_models_glance.csv"
+)
+write_csv_if_nonempty(
+  benchmark_contrasts_df,
+  "cumulative_def1_prior_feedback_benchmark_bin_contrasts_raw.csv"
+)
+write_csv_if_nonempty(
+  benchmark_formula_audit_df,
+  "cumulative_def1_prior_feedback_benchmark_formula_audit.csv",
+  AUDIT_DIR
+)
+write_csv_if_nonempty(
+  benchmark_readiness_df,
+  "cumulative_def1_prior_feedback_benchmark_outcome_readiness.csv",
+  AUDIT_DIR
+)
+
 output_index <- tibble(
   file = c(
     "cumulative_def1_prior_feedback_models_tidy.csv",
@@ -1135,18 +1736,28 @@ output_index <- tibble(
     "cumulative_def1_prior_feedback_relative_bin_contrasts_raw.csv",
     "cumulative_def1_prior_feedback_continuous_trends_raw.csv",
     "cumulative_def1_prior_feedback_continuous_time_tests_raw.csv",
+    "cumulative_def1_prior_feedback_benchmark_models_tidy.csv",
+    "cumulative_def1_prior_feedback_benchmark_models_glance.csv",
+    "cumulative_def1_prior_feedback_benchmark_bin_contrasts_raw.csv",
     "design_audit/cumulative_def1_prior_feedback_formula_audit.csv",
     "design_audit/cumulative_def1_prior_feedback_outcome_readiness.csv",
+    "design_audit/cumulative_def1_prior_feedback_benchmark_formula_audit.csv",
+    "design_audit/cumulative_def1_prior_feedback_benchmark_outcome_readiness.csv",
     "design_audit/prior_feedback_source_availability.csv"
   ),
   purpose = c(
-    "Fixed-effect coefficients and odds ratios for all fitted feedback models.",
-    "Model fit diagnostics and sample sizes.",
-    "Unadjusted marginal worse/better-than-typical contrasts by time bin.",
+    "Fixed-effect coefficients and odds ratios for the author-relative feedback models.",
+    "Model fit diagnostics and sample sizes for the author-relative feedback models.",
+    "Unadjusted marginal worse/better-than-typical author-relative contrasts by time bin.",
     "Within-author-subreddit feedback slopes by time bin.",
     "Unadjusted pairwise time-bin slope comparisons.",
-    "Exact formulas, sample sizes, and control sets.",
-    "Outcome-specific support after score-status and conditioning filters.",
+    "Fixed-effect coefficients and odds ratios for raw-score and subreddit-benchmark feedback models.",
+    "Model fit diagnostics and sample sizes for the raw-score and subreddit-benchmark feedback models.",
+    "Marginal category contrasts by time bin for raw, mean-plus-or-minus-SD, and extreme-1,000 feedback categories.",
+    "Exact formulas, sample sizes, and control sets for author-relative models.",
+    "Outcome-specific support after score-status and conditioning filters for author-relative models.",
+    "Exact formulas, sample sizes, and control sets for raw-score and subreddit-benchmark models.",
+    "Outcome-specific support and category counts for raw-score and subreddit-benchmark models.",
     "Availability of BigQuery feature and annotation sources."
   )
 )

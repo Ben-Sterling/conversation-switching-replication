@@ -1,0 +1,400 @@
+-- ============================================================
+-- 009_build_cumulative_def1_prior_subreddit_score_reference.sql
+--
+-- Purpose
+--   Add three designated-prior reception benchmarks for the cumulative
+--   Definition 1 prior-feedback models:
+--
+--   1. Raw score category: < 1, = 1, or > 1.
+--   2. Raw-score position relative to the mean and SD of all observed scored
+--      comments in the designated prior subreddit.
+--   3. Deterministic membership in the lowest 1,000, middle, or highest
+--      1,000 observed scored comments in the designated prior subreddit.
+--
+-- Reference universe
+--   All scored comments made by the union-sampled authors in
+--   target_expansion_comments_annotated_${RUN_ID}, restricted to subreddits
+--   that appear as designated-prior subreddits in the cumulative Def. 1
+--   target-balanced sample. This is the same observed-comment universe used
+--   by the existing prior_subreddit_mean_score / prior_subreddit_sd_score
+--   fields; it is not the complete platform-wide Reddit comment universe.
+--
+-- Important
+--   The rank and mean/SD reference distributions cover the full configured
+--   study period, rather than only comments that occurred before the
+--   designated prior. They describe the prior's relative eventual reception
+--   in its subreddit. The existing author-relative feedback features remain
+--   the temporally ordered within-author estimand.
+--
+-- Outputs
+--   expanded_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}
+--   audit_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}
+--   cumulative_def1_prior_subreddit_score_reference_integrity_checks_${RUN_ID}
+-- ============================================================
+
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, prior_subreddit, author
+AS
+WITH feedback_rows AS (
+  SELECT
+    comparison_implementation,
+    multi_definition,
+    sampled_pair_id,
+    analysis_sample_type,
+    window_start_minutes,
+    window_end_minutes,
+    window_label,
+    prior_context_type,
+    author,
+    anchor_comment_fullname,
+    prior_comment_fullname,
+    LOWER(TRIM(prior_subreddit)) AS prior_subreddit,
+    CAST(prior_comment_score AS INT64) AS prior_comment_score
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_author_subreddit_prior_feedback_features_${RUN_ID}`
+  WHERE comparison_implementation = 'cumulative_lookback'
+    AND multi_definition = 'def1_cumulative_exclusive_singleton'
+    AND conversation_type = 'multi_conversation'
+    AND prior_subreddit IS NOT NULL
+    AND prior_comment_fullname IS NOT NULL
+    AND prior_comment_score IS NOT NULL
+),
+
+relevant_subreddits AS (
+  SELECT DISTINCT prior_subreddit
+  FROM feedback_rows
+),
+
+comments_deduplicated AS (
+  SELECT * EXCEPT(row_number_within_comment)
+  FROM (
+    SELECT
+      c.comment_fullname,
+      c.comment_id,
+      c.created_utc,
+      LOWER(TRIM(c.subreddit)) AS prior_subreddit,
+      CAST(c.comment_score AS INT64) AS comment_score,
+      ROW_NUMBER() OVER (
+        PARTITION BY c.comment_fullname
+        ORDER BY c.created_utc, c.comment_id
+      ) AS row_number_within_comment
+    FROM `${PROJECT_ID}.${OUTPUT_DATASET}.target_expansion_comments_annotated_${RUN_ID}` AS c
+    JOIN relevant_subreddits AS r
+      ON LOWER(TRIM(c.subreddit)) = r.prior_subreddit
+    WHERE c.comment_fullname IS NOT NULL
+      AND c.comment_score IS NOT NULL
+  )
+  WHERE row_number_within_comment = 1
+),
+
+ranked_subreddit_comments AS (
+  SELECT
+    prior_subreddit,
+    comment_fullname,
+    comment_score,
+
+    COUNT(*) OVER (
+      PARTITION BY prior_subreddit
+    ) AS n_scored_comments_in_prior_subreddit,
+
+    AVG(CAST(comment_score AS FLOAT64)) OVER (
+      PARTITION BY prior_subreddit
+    ) AS prior_subreddit_mean_score_reference,
+
+    STDDEV_SAMP(CAST(comment_score AS FLOAT64)) OVER (
+      PARTITION BY prior_subreddit
+    ) AS prior_subreddit_sd_score_reference,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY prior_subreddit
+      ORDER BY comment_score ASC, created_utc ASC, comment_id ASC, comment_fullname ASC
+    ) AS prior_score_rank_ascending,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY prior_subreddit
+      ORDER BY comment_score DESC, created_utc ASC, comment_id ASC, comment_fullname ASC
+    ) AS prior_score_rank_descending
+  FROM comments_deduplicated
+),
+
+joined AS (
+  SELECT
+    f.*,
+
+    r.comment_fullname IS NOT NULL AS prior_score_subreddit_reference_found,
+    r.n_scored_comments_in_prior_subreddit,
+    r.prior_subreddit_mean_score_reference,
+    r.prior_subreddit_sd_score_reference,
+    r.prior_score_rank_ascending,
+    r.prior_score_rank_descending,
+
+    CASE
+      WHEN f.prior_comment_score < 1 THEN 'score_below_1'
+      WHEN f.prior_comment_score = 1 THEN 'score_equal_1'
+      WHEN f.prior_comment_score > 1 THEN 'score_above_1'
+      ELSE NULL
+    END AS prior_score_raw_default_bin,
+
+    SAFE_DIVIDE(
+      CAST(f.prior_comment_score AS FLOAT64) - r.prior_subreddit_mean_score_reference,
+      NULLIF(r.prior_subreddit_sd_score_reference, 0)
+    ) AS prior_score_subreddit_z_reference
+
+  FROM feedback_rows AS f
+  LEFT JOIN ranked_subreddit_comments AS r
+    ON f.prior_subreddit = r.prior_subreddit
+   AND f.prior_comment_fullname = r.comment_fullname
+)
+
+SELECT
+  *,
+
+  n_scored_comments_in_prior_subreddit >= 2
+    AND prior_subreddit_sd_score_reference > 0
+    AS has_prior_score_subreddit_sd_reference,
+
+  CASE
+    WHEN NOT prior_score_subreddit_reference_found THEN NULL
+    WHEN n_scored_comments_in_prior_subreddit < 2 THEN NULL
+    WHEN prior_subreddit_sd_score_reference IS NULL
+      OR prior_subreddit_sd_score_reference <= 0 THEN NULL
+    WHEN prior_score_subreddit_z_reference <= -1
+      THEN 'one_sd_below_subreddit_mean'
+    WHEN prior_score_subreddit_z_reference >= 1
+      THEN 'one_sd_above_subreddit_mean'
+    ELSE 'within_one_sd_of_subreddit_mean'
+  END AS prior_score_subreddit_sd_bin,
+
+  n_scored_comments_in_prior_subreddit >= 2000
+    AS has_prior_score_subreddit_extreme_1000_reference,
+
+  CASE
+    WHEN NOT prior_score_subreddit_reference_found THEN NULL
+    WHEN n_scored_comments_in_prior_subreddit < 2000 THEN NULL
+    WHEN prior_score_rank_ascending <= 1000
+      THEN 'lowest_1000_in_subreddit'
+    WHEN prior_score_rank_descending <= 1000
+      THEN 'highest_1000_in_subreddit'
+    ELSE 'middle_score'
+  END AS prior_score_subreddit_extreme_1000_bin,
+
+  CURRENT_TIMESTAMP() AS prior_subreddit_score_reference_built_at_utc
+FROM joined;
+
+
+-- ============================================================
+-- Outcome / category support audit
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.audit_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}`
+CLUSTER BY window_end_minutes, prior_context_type, benchmark_family
+AS
+WITH features AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}`
+)
+
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  'raw_prior_score_default' AS benchmark_family,
+  prior_score_raw_default_bin AS benchmark_bin,
+
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT prior_subreddit) AS n_prior_subreddits,
+  AVG(CAST(prior_comment_score AS FLOAT64)) AS mean_prior_comment_score,
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM features
+GROUP BY 1, 2, 3, 4, 5, 6, 7
+
+UNION ALL
+
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  'prior_score_relative_to_subreddit_mean_sd',
+  prior_score_subreddit_sd_bin,
+
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT prior_subreddit) AS n_prior_subreddits,
+  AVG(CAST(prior_comment_score AS FLOAT64)) AS mean_prior_comment_score,
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM features
+WHERE has_prior_score_subreddit_sd_reference
+GROUP BY 1, 2, 3, 4, 5, 6, 7
+
+UNION ALL
+
+SELECT
+  analysis_sample_type,
+  window_start_minutes,
+  window_end_minutes,
+  window_label,
+  prior_context_type,
+  'prior_score_subreddit_extreme_1000',
+  prior_score_subreddit_extreme_1000_bin,
+
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT author) AS n_authors,
+  COUNT(DISTINCT prior_subreddit) AS n_prior_subreddits,
+  AVG(CAST(prior_comment_score AS FLOAT64)) AS mean_prior_comment_score,
+  CURRENT_TIMESTAMP() AS audited_at_utc
+FROM features
+WHERE has_prior_score_subreddit_extreme_1000_reference
+GROUP BY 1, 2, 3, 4, 5, 6, 7;
+
+
+-- ============================================================
+-- Integrity checks
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `${PROJECT_ID}.${OUTPUT_DATASET}.cumulative_def1_prior_subreddit_score_reference_integrity_checks_${RUN_ID}`
+AS
+WITH features AS (
+  SELECT *
+  FROM `${PROJECT_ID}.${OUTPUT_DATASET}.expanded_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}`
+),
+
+checks AS (
+  SELECT
+    'one_reference_row_per_feedback_anchor' AS check_name,
+    'critical' AS severity,
+    COUNT(*) - COUNT(DISTINCT CONCAT(
+      comparison_implementation, '|',
+      multi_definition, '|',
+      sampled_pair_id, '|',
+      anchor_comment_fullname
+    )) AS n_violations,
+    COUNT(*) AS n_units_checked,
+    'Expected one score-reference row per cumulative Def. 1 multi anchor.' AS detail
+  FROM features
+
+  UNION ALL
+
+  SELECT
+    'all_designated_priors_found_in_subreddit_reference',
+    'critical',
+    COUNTIF(NOT prior_score_subreddit_reference_found),
+    COUNT(*),
+    'Every designated prior should occur in the sampled-author score reference universe.'
+  FROM features
+
+  UNION ALL
+
+  SELECT
+    'raw_default_bin_is_complete_and_valid',
+    'critical',
+    COUNTIF(
+      prior_score_raw_default_bin IS NULL
+      OR prior_score_raw_default_bin NOT IN (
+        'score_below_1',
+        'score_equal_1',
+        'score_above_1'
+      )
+    ),
+    COUNT(*),
+    'Every scored designated prior must be in exactly one raw score category.'
+  FROM features
+
+  UNION ALL
+
+  SELECT
+    'sd_bin_is_present_only_with_valid_reference',
+    'critical',
+    COUNTIF(
+      (
+        has_prior_score_subreddit_sd_reference
+        AND prior_score_subreddit_sd_bin IS NULL
+      )
+      OR (
+        NOT has_prior_score_subreddit_sd_reference
+        AND prior_score_subreddit_sd_bin IS NOT NULL
+      )
+    ),
+    COUNT(*),
+    'The mean-plus-or-minus-SD category must be defined exactly when the reference SD is valid.'
+  FROM features
+
+  UNION ALL
+
+  SELECT
+    'extreme_1000_bin_is_present_only_with_disjoint_support',
+    'critical',
+    COUNTIF(
+      (
+        has_prior_score_subreddit_extreme_1000_reference
+        AND prior_score_subreddit_extreme_1000_bin IS NULL
+      )
+      OR (
+        NOT has_prior_score_subreddit_extreme_1000_reference
+        AND prior_score_subreddit_extreme_1000_bin IS NOT NULL
+      )
+    ),
+    COUNT(*),
+    'Extreme categories require at least 2,000 scored comments so lowest and highest 1,000 cannot overlap.'
+  FROM features
+
+  UNION ALL
+
+  SELECT
+    'extreme_1000_rank_membership_matches_category',
+    'critical',
+    COUNTIF(
+      (
+        prior_score_subreddit_extreme_1000_bin = 'lowest_1000_in_subreddit'
+        AND prior_score_rank_ascending > 1000
+      )
+      OR (
+        prior_score_subreddit_extreme_1000_bin = 'highest_1000_in_subreddit'
+        AND prior_score_rank_descending > 1000
+      )
+      OR (
+        prior_score_subreddit_extreme_1000_bin = 'middle_score'
+        AND (
+          prior_score_rank_ascending <= 1000
+          OR prior_score_rank_descending <= 1000
+        )
+      )
+    ),
+    COUNTIF(has_prior_score_subreddit_extreme_1000_reference),
+    'Extreme category labels must agree with deterministic score ranks.'
+  FROM features
+)
+
+SELECT
+  check_name,
+  severity,
+  n_violations,
+  n_units_checked,
+  detail,
+  n_violations = 0 AS passed,
+  CURRENT_TIMESTAMP() AS checked_at_utc
+FROM checks;
+
+
+-- ============================================================
+-- Quick inspection
+-- ============================================================
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.cumulative_def1_prior_subreddit_score_reference_integrity_checks_${RUN_ID}`
+ORDER BY severity, check_name;
+
+SELECT *
+FROM `${PROJECT_ID}.${OUTPUT_DATASET}.audit_cumulative_def1_prior_subreddit_score_reference_${RUN_ID}`
+ORDER BY
+  window_end_minutes,
+  prior_context_type,
+  benchmark_family,
+  benchmark_bin;

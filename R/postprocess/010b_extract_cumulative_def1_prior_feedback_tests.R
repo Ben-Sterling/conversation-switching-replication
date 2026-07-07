@@ -3,6 +3,13 @@
 #
 # Applies transparent multiple-testing adjustments to the raw marginal
 # feedback contrasts and continuous time-slope comparisons produced by 010a.
+#
+# This script now processes two distinct model families:
+#   1. Author-relative feedback models, where reception is compared with the
+#      author's earlier reception in the same prior subreddit.
+#   2. Raw-score and prior-subreddit benchmark models, where reception is
+#      classified by score = 1, raw-score mean ± 1 SD, or bottom/middle/top
+#      1,000 position within the observed prior-subreddit score distribution.
 # ============================================================
 
 required_packages <- c("tidyverse", "readr", "scales")
@@ -55,24 +62,44 @@ format_p <- function(x) {
   )
 }
 
+get_ci_low <- function(data) {
+  candidates <- c("ci_low", "lower.CL", "asymp.LCL", "conf.low")
+  column <- candidates[candidates %in% names(data)][1]
+  if (length(column) == 0 || is.na(column)) {
+    return(rep(NA_real_, nrow(data)))
+  }
+  as.numeric(data[[column]])
+}
+
+get_ci_high <- function(data) {
+  candidates <- c("ci_high", "upper.CL", "asymp.UCL", "conf.high")
+  column <- candidates[candidates %in% names(data)][1]
+  if (length(column) == 0 || is.na(column)) {
+    return(rep(NA_real_, nrow(data)))
+  }
+  as.numeric(data[[column]])
+}
+
+# ============================================================
+# 1. Read raw 010a contrast outputs
+# ============================================================
+
 relative_raw <- read_csv_if_exists(
   file.path(OUT_DIR, "cumulative_def1_prior_feedback_relative_bin_contrasts_raw.csv")
 )
 continuous_time_raw <- read_csv_if_exists(
   file.path(OUT_DIR, "cumulative_def1_prior_feedback_continuous_time_tests_raw.csv")
 )
+benchmark_raw <- read_csv_if_exists(
+  file.path(
+    OUT_DIR,
+    "cumulative_def1_prior_feedback_benchmark_bin_contrasts_raw.csv"
+  )
+)
 
-get_ci_low <- function(data) {
-  column <- c("lower.CL", "asymp.LCL", "conf.low")[c("lower.CL", "asymp.LCL", "conf.low") %in% names(data)][1]
-  if (length(column) == 0 || is.na(column)) return(rep(NA_real_, nrow(data)))
-  as.numeric(data[[column]])
-}
-
-get_ci_high <- function(data) {
-  column <- c("upper.CL", "asymp.UCL", "conf.high")[c("upper.CL", "asymp.UCL", "conf.high") %in% names(data)][1]
-  if (length(column) == 0 || is.na(column)) return(rep(NA_real_, nrow(data)))
-  as.numeric(data[[column]])
-}
+# ============================================================
+# 2. Author-relative categorical feedback contrasts
+# ============================================================
 
 if (nrow(relative_raw) > 0) {
   relative_raw$ci_low <- get_ci_low(relative_raw)
@@ -87,7 +114,8 @@ if (nrow(relative_raw) > 0) {
     mutate(
       p.value_holm = p.adjust(p.value, method = "holm"),
       p.value_holm_label = format_p(p.value_holm),
-      adjustment_family = "Holm across two feedback-bin contrasts × three lag bins"
+      adjustment_family =
+        "Holm across two author-relative feedback contrasts × three lag bins"
     ) |>
     ungroup() |>
     mutate(
@@ -105,6 +133,10 @@ if (nrow(relative_raw) > 0) {
   )
 }
 
+# ============================================================
+# 3. Author-relative continuous-slope time comparisons
+# ============================================================
+
 if (nrow(continuous_time_raw) > 0) {
   continuous_time_tests <- continuous_time_raw |>
     group_by(
@@ -115,7 +147,8 @@ if (nrow(continuous_time_raw) > 0) {
     mutate(
       p.value_holm = p.adjust(p.value, method = "holm"),
       p.value_holm_label = format_p(p.value_holm),
-      adjustment_family = "Holm across three pairwise lag-bin slope comparisons"
+      adjustment_family =
+        "Holm across three pairwise lag-bin slope comparisons"
     ) |>
     ungroup() |>
     mutate(
@@ -135,26 +168,84 @@ if (nrow(continuous_time_raw) > 0) {
   )
 }
 
+# ============================================================
+# 4. Raw-score and prior-subreddit benchmark contrasts
+#
+# Each benchmark family has two planned contrasts in each of three lag bins.
+# Holm correction is therefore applied separately across six tests within:
+#   feedback family × outcome × parameterization.
+# The no-prior-quality and prior-quality sensitivity models remain separate
+# multiplicity families because they answer separate specifications.
+# ============================================================
+
+if (nrow(benchmark_raw) > 0) {
+  benchmark_raw$ci_low <- get_ci_low(benchmark_raw)
+  benchmark_raw$ci_high <- get_ci_high(benchmark_raw)
+
+  benchmark_tests <- benchmark_raw |>
+    group_by(
+      feedback_family,
+      outcome_id,
+      parameterization_id
+    ) |>
+    mutate(
+      p.value_holm = p.adjust(p.value, method = "holm"),
+      p.value_holm_label = format_p(p.value_holm),
+      adjustment_family =
+        "Holm across two benchmark-category contrasts × three lag bins"
+    ) |>
+    ungroup() |>
+    mutate(
+      estimate_odds_ratio = if_else(family == "binomial", exp(estimate), NA_real_),
+      conf.low_odds_ratio = if_else(family == "binomial", exp(ci_low), NA_real_),
+      conf.high_odds_ratio = if_else(family == "binomial", exp(ci_high), NA_real_)
+    )
+
+  readr::write_csv(
+    benchmark_tests,
+    file.path(
+      TABLE_DIR,
+      "cumulative_def1_prior_feedback_benchmark_bin_contrasts_holm.csv"
+    )
+  )
+}
+
+# ============================================================
+# 5. Documentation
+# ============================================================
+
 readme <- c(
   "# Cumulative Definition 1 prior-feedback tests",
   "",
-  "The feedback exposure is the designated prior comment's reception relative to the same author's earlier reception in the same prior subreddit.",
+  "All analyses are restricted to multi-conversation rows because single-conversation anchors have no designated prior-feedback exposure.",
   "",
-  "The analysis is restricted to multi-conversation rows because single-conversation anchors have no designated prior feedback exposure.",
+  "## Author-relative feedback contrasts",
   "",
-  "## Relative-bin contrasts",
+  "The author-relative exposure compares the designated prior comment's reception with the same author's earlier reception in the same prior subreddit.",
   "",
   "For the any-history sample, bins use a raw cube-root-score deviation of at most -0.25, between -0.25 and 0.25, and at least 0.25.",
   "",
   "For the reliable-history sample, bins use a standardized author-by-subreddit deviation of at most -0.5 SD, between -0.5 and 0.5 SD, and at least 0.5 SD.",
   "",
-  "Each contrast compares worse-than-usual or better-than-usual reception with typical reception within a lag bin. Holm adjustments cover the two contrasts across the three lag bins for an outcome, baseline-support sample, and model parameterization.",
+  "Each contrast compares worse-than-usual or better-than-usual reception with typical reception within a lag bin. Holm adjustments cover the two contrasts across the three lag bins within each outcome, baseline-support sample, and model parameterization.",
   "",
-  "## Continuous time tests",
+  "## Author-relative continuous time tests",
   "",
-  "These compare the continuous prior-feedback slope across the three lag bins. Holm adjustments cover the three pairwise lag-bin comparisons for an outcome and baseline-support sample."
+  "These compare the continuous author-relative prior-feedback slope across the three lag bins. Holm adjustments cover the three pairwise lag-bin slope comparisons within each outcome, baseline-support sample, and model parameterization.",
+  "",
+  "## Raw-score and prior-subreddit benchmark contrasts",
+  "",
+  "These benchmark models use three separate prior-reception definitions. First, raw prior score is classified as below 1, equal to 1, or above 1; score equal to 1 is the reference category.",
+  "",
+  "Second, the designated prior is classified as at least one raw-score standard deviation below its prior subreddit's observed mean, within one standard deviation of that mean, or at least one standard deviation above it; the within-one-SD category is the reference.",
+  "",
+  "Third, the designated prior is classified as among the lowest 1,000, middle, or highest 1,000 observed scored comments in its prior subreddit; the middle category is the reference. Extreme-rank categories are defined only in prior subreddits with at least 2,000 scored comments, preventing overlap between the lowest and highest groups.",
+  "",
+  "For each benchmark family, Holm adjustments cover the two planned category contrasts across the three lag bins within each feedback family, outcome, and model parameterization."
 )
+
 writeLines(
   readme,
   file.path(TABLE_DIR, "README_cumulative_def1_prior_feedback_tests.md")
 )
+
